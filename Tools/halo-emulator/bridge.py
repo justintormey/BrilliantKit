@@ -1,0 +1,174 @@
+"""A virtual Halo on a TCP port, for EmulatorTransport.
+
+    python bridge.py [port]          the glasses
+    port + 1000                      controls, one JSON object per line:
+      {"button": "single"}           press ("single", "double", "long")
+      {"tap": "double"}
+      {"mic": "<base64 PCM>"}        sound for the microphone
+      {"camera_error": true}         the next photo fails
+      {"drop": true}                 cut the link
+      {"lens": true}                 reply: what is lit, and a PNG
+      {"state": true}                reply: microphone and camera on or off
+
+It copies the firmware's command line: one write is one line, split again on
+any newline inside it, and 0x03 interrupts. It does not copy radio timing,
+pairing or memory limits.
+"""
+import base64
+import io
+import json
+import logging
+import socket
+import socketserver
+import struct
+import sys
+import tempfile
+import threading
+
+from halo_emulator import HaloEmulator
+from PIL import Image, ImageDraw
+
+logging.basicConfig(level=logging.INFO, format="%(message)s")
+log = logging.getLogger("bridge")
+
+
+class Glasses:
+    def __init__(self):
+        self.client = None
+        self.lock = threading.Lock()
+        self.emu = HaloEmulator(tempfile.mkdtemp(prefix="halo_"), print_handler=self.printed)
+        self.emu._bluetooth.add_send_listener(lambda data: self.notify(b"\x01" + data))
+        self.emu.set_bluetooth_connected(False)
+        self.emu.connect()
+
+    def printed(self, text):
+        self.notify(text.encode() + b"\n")
+
+    def notify(self, data):
+        with self.lock:
+            if self.client:
+                try:
+                    self.client.sendall(struct.pack(">IB", len(data) + 1, 0) + data)
+                except OSError:
+                    pass
+
+    def write(self, data):
+        if not data:
+            return
+        if data[0] == 1:
+            self.emu.inject_bluetooth_data(data[1:])
+        elif data[0] in (3, 4, 5):
+            self.emu.stop()
+            self.emu.connect()
+        else:
+            for line in data.decode().split("\n"):
+                if line:
+                    self.run(line)
+
+    def run(self, line):
+        if "require(" in line:  # runs until it is interrupted
+            (self.emu._sandbox_dir / "boot.lua").write_text(line)
+            self.emu.start("boot.lua")
+            return
+        try:
+            self.emu.execute_lua(line)
+        except Exception as error:
+            self.printed(str(error))
+
+    def attach(self, sock):
+        with self.lock:
+            if self.client:  # one connection at a time, like Halo
+                return False
+            self.client = sock
+        self.emu.set_bluetooth_connected(True)
+        return True
+
+    def detach(self):
+        with self.lock:
+            self.client = None
+        self.emu.set_bluetooth_connected(False)
+
+    def control(self, command):
+        if "button" in command:
+            getattr(self.emu, f"inject_button_{command['button']}")()
+        if "tap" in command:
+            self.emu.inject_imu_tap(command["tap"])
+        if "mic" in command:
+            self.emu.inject_microphone_data(base64.b64decode(command["mic"]))
+        if "camera_error" in command:
+            self.emu.inject_camera_capture_error()
+        if "drop" in command and self.client:
+            self.client.shutdown(socket.SHUT_RDWR)
+        if "state" in command:
+            return {"mic": self.emu._microphone._streaming, "camera": self.emu._camera._active,
+                    "running": self.emu.is_running()}
+        if "lens" in command:
+            picture = self.emu.get_framebuffer().convert("RGB")
+            circle = Image.new("L", (256, 256), 0)
+            ImageDraw.Draw(circle).ellipse((0, 0, 255, 255), fill=255)
+            gray = picture.convert("L")
+            outside = Image.composite(Image.new("L", (256, 256), 0), gray, circle)
+            seen = Image.composite(picture, Image.new("RGB", (256, 256), (45, 45, 45)), circle)
+            png = io.BytesIO()
+            seen.save(png, "PNG")
+            return {"lit": sum(v > 0 for v in gray.getdata()), "outside": sum(v > 0 for v in outside.getdata()),
+                    "rows": self.rows(gray), "png": base64.b64encode(png.getvalue()).decode()}
+        return {"ok": True}
+
+    @staticmethod
+    def rows(gray):
+        """Top edges of the 24-pixel text bands that have something in them."""
+        return [top for top in (32, 60, 84, 108, 132, 156, 180)
+                if gray.crop((0, top, 256, top + 16)).getbbox()]
+
+
+def read(sock, count):
+    data = b""
+    while len(data) < count:
+        more = sock.recv(count - len(data))
+        if not more:
+            raise ConnectionError
+        data += more
+    return data
+
+
+def serve(port):
+    glasses = Glasses()
+
+    class Phone(socketserver.BaseRequestHandler):
+        def handle(self):
+            self.request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            if not glasses.attach(self.request):
+                return
+            log.info("phone connected")
+            try:
+                while True:
+                    length = struct.unpack(">I", read(self.request, 4))[0]
+                    body = read(self.request, length)
+                    if body[0] == 0:
+                        glasses.write(body[1:])
+            except (ConnectionError, OSError):
+                log.info("phone gone")
+            finally:
+                glasses.detach()
+
+    class Controls(socketserver.StreamRequestHandler):
+        def handle(self):
+            for line in self.rfile:
+                try:
+                    reply = glasses.control(json.loads(line))
+                except Exception as error:
+                    reply = {"error": repr(error)}
+                self.wfile.write(json.dumps(reply).encode() + b"\n")
+
+    socketserver.ThreadingTCPServer.allow_reuse_address = True
+    socketserver.ThreadingTCPServer.daemon_threads = True
+    threading.Thread(
+        target=socketserver.ThreadingTCPServer(("127.0.0.1", port + 1000), Controls).serve_forever, daemon=True
+    ).start()
+    log.info("virtual Halo on %d, controls on %d", port, port + 1000)
+    socketserver.ThreadingTCPServer(("127.0.0.1", port), Phone).serve_forever()
+
+
+if __name__ == "__main__":
+    serve(int(sys.argv[1]) if len(sys.argv) > 1 else 18765)

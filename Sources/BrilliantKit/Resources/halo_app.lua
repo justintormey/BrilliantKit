@@ -1,0 +1,346 @@
+-- The program BrilliantKit runs on Halo. The phone decides everything; this
+-- draws rows, streams the microphone, takes one photo when asked and reports
+-- the button. Written against halo-firmware 0.8.33. Frame uses its own program.
+--
+-- Phone to glasses: one Bluetooth write per message, [type][size hi][size lo][payload].
+-- Glasses to phone: [type][payload]. Types match BrilliantMessageType in Swift.
+
+local PROTOCOL = 1
+
+local MIC_DATA, MIC_END = 0x05, 0x06
+local PHOTO_DATA, PHOTO_END = 0x07, 0x08
+local BUTTON, READY, BATTERY, NOTICE = 0x09, 0x0a, 0x0c, 0x0e
+local TAKE_PHOTO, SCREEN, BUTTON_SEEN, MIC = 0x0d, 0x21, 0x22, 0x30
+
+local NOTICE_PHOTO_FAILED, NOTICE_MIC_LOST, NOTICE_STOPPED = 1, 2, 3
+local QUALITY = { [0] = 'VERY_LOW', 'LOW', 'MEDIUM', 'HIGH', 'VERY_HIGH' }
+local COLORS = { [0] = 0xFFFFFF, 0x4DD2FF, 0xFFB000, 0xFF5050, 0x9A9A9A }
+local ROW_HEIGHT = 20
+
+local inbox, outbox = {}, {}
+local rows = {}
+local lens_on = false
+local mic_on = false
+local photo = nil
+local press_deadline, message_until = nil, nil
+local connected = true
+
+-- Halo raises a break once, in the innermost pcall. Hand it on so the phone
+-- gets the command line back.
+local function try(f, ...)
+    local ok, result = pcall(f, ...)
+    if not ok and type(result) == 'string' and result:find('interrupted$') then
+        error(result, 0)
+    end
+    return ok, result
+end
+
+local function now() return frame.time.utc() end
+
+-- Sends one packet, waiting out a busy radio for up to `patience` seconds.
+local function send(data, patience)
+    local give_up = now() + patience
+    while true do
+        if try(frame.bluetooth.send, data) then return true end
+        if not frame.bluetooth.is_connected() or now() > give_up then return false end
+        frame.sleep(0.002)
+    end
+end
+
+-- Even, and small enough that each packet is one link-layer packet.
+-- From brilliant_msg's audio.lua by CitizenOneX, BSD-3-Clause (THIRD_PARTY_NOTICES.md).
+local function chunk_size()
+    local size = math.min(frame.bluetooth.max_length() - 1, 240)
+    return size - size % 2
+end
+
+local function notice(code, text)
+    send(string.char(NOTICE, code) .. tostring(text):sub(1, 120), 1)
+end
+
+-- Lens ------------------------------------------------------------------
+
+local function wake_lens()
+    if not lens_on then
+        frame.display.power_save(false)
+        lens_on = true
+    end
+end
+
+local function blank_lens()
+    frame.display.clear(0)
+    rows = {}
+    if lens_on then
+        frame.display.power_save(true)
+        lens_on = false
+    end
+end
+
+-- Draws only the rows that changed. There is no second buffer to flip, so a
+-- full clear on every word would flicker.
+local function draw(new_rows)
+    if next(new_rows) == nil then
+        blank_lens()
+        return
+    end
+    wake_lens()
+    frame.display.set_font(1, 16, 1)
+    for y in pairs(rows) do
+        if not new_rows[y] then
+            frame.display.rect(1, y, 256, ROW_HEIGHT, 0, true)
+        end
+    end
+    for y, row in pairs(new_rows) do
+        local old = rows[y]
+        if not old or old.text ~= row.text or old.x ~= row.x or old.color ~= row.color then
+            if old then frame.display.rect(1, y, 256, ROW_HEIGHT, 0, true) end
+            frame.display.text(row.text, row.x, y, row.color)
+        end
+    end
+    rows = new_rows
+end
+
+-- [x][y][color][length][text], repeated
+local function parse_rows(payload)
+    local parsed, at = {}, 1
+    while at + 3 <= #payload do
+        local x, y, color, length = payload:byte(at, at + 3)
+        parsed[y + 1] = {
+            x = x + 1,
+            color = COLORS[color] or COLORS[0],
+            text = payload:sub(at + 4, at + 3 + length),
+        }
+        at = at + 4 + length
+    end
+    return parsed
+end
+
+-- The glasses' own messages, for when the phone is not there to draw one.
+local function local_message(first, second)
+    draw({
+        [109] = { x = 129 - #first * 8, color = COLORS[2], text = first },
+        [133] = { x = 129 - #second * 8, color = COLORS[2], text = second },
+    })
+    message_until = now() + 4
+end
+
+local function tone(seed)
+    if frame.sound then
+        try(frame.sound.play_async, 'blip', { seed = seed, duration_ms = 150, volume = 25 })
+    end
+end
+
+-- Microphone ------------------------------------------------------------
+
+local function stop_mic()
+    if mic_on then
+        mic_on = false
+        try(frame.microphone.stop)
+        send(string.char(MIC_END), 0.5)
+    end
+end
+
+local function start_mic(rate)
+    if mic_on then return end -- apps re-send "on" after every reply
+    local ok, err = try(frame.microphone.start, { sample_rate = rate, bit_depth = 16, channels = 1 })
+    mic_on = ok
+    if ok then
+        tone(7)
+    else
+        notice(NOTICE_MIC_LOST, err)
+    end
+end
+
+local function pump_mic()
+    for _ = 1, 8 do
+        local ok, sound = try(frame.microphone.read, chunk_size())
+        if not ok then
+            mic_on = false
+            try(frame.microphone.stop)
+            notice(NOTICE_MIC_LOST, sound)
+            return
+        end
+        if sound == nil then
+            stop_mic()
+            return
+        end
+        if sound == '' then return end
+        send(string.char(MIC_DATA) .. sound, 0.1)
+    end
+end
+
+-- Camera ----------------------------------------------------------------
+
+local function end_photo(err)
+    photo = nil
+    try(frame.camera.power_save, true)
+    if err then notice(NOTICE_PHOTO_FAILED, err) end
+end
+
+local function start_photo(quality)
+    if photo then return end
+    photo = { quality = QUALITY[quality] or 'MEDIUM', stage = 'wake', sent = 0, give_up = now() + 10 }
+    tone(21)
+    local ok, err = try(frame.camera.power_save, false)
+    if not ok then end_photo(err) end
+end
+
+-- Does a little of the photo and returns, so the microphone keeps running.
+local function pump_photo()
+    if now() > photo.give_up then
+        end_photo('timed out')
+        return
+    end
+    local ok, err = try(function()
+        if photo.stage == 'wake' then
+            if not frame.camera.is_awake or frame.camera.is_awake() then
+                frame.camera.capture({ resolution = 640, quality = photo.quality })
+                photo.stage = 'develop'
+            end
+        elseif photo.stage == 'develop' then
+            if frame.camera.image_ready() then photo.stage = 'send' end
+        else
+            for _ = 1, 6 do
+                local data = frame.camera.read(chunk_size())
+                if data == nil then
+                    if not send(string.char(PHOTO_END) .. string.pack('>I4', photo.sent), 2) then
+                        error('link too slow')
+                    end
+                    photo.stage = 'done'
+                    return
+                elseif data ~= '' then
+                    if not send(string.char(PHOTO_DATA) .. data, 2) then error('link too slow') end
+                    photo.sent = photo.sent + #data
+                end
+            end
+        end
+    end)
+    if not ok then
+        end_photo(err)
+    elseif photo.stage == 'done' then
+        end_photo()
+    end
+end
+
+-- Events ----------------------------------------------------------------
+
+-- Callbacks run between any two instructions, so they only queue.
+local function queue_button(code)
+    return function() outbox[#outbox + 1] = code end
+end
+
+local function handle(message)
+    local kind = message:byte(1)
+    if #message < 3 then return end
+    local payload = message:sub(4)
+    if #payload ~= (message:byte(2) << 8 | message:byte(3)) then return end
+
+    if kind == SCREEN then
+        message_until = nil
+        draw(parse_rows(payload))
+    elseif kind == MIC then
+        if payload:byte(1) == 1 then
+            start_mic(payload:byte(2) == 8 and 8000 or 16000)
+        else
+            stop_mic()
+        end
+    elseif kind == TAKE_PHOTO then
+        start_photo(payload:byte(1))
+    elseif kind == BUTTON_SEEN then
+        press_deadline = nil
+    end
+end
+
+local function phone_gone()
+    local was_busy = mic_on or photo ~= nil
+    if mic_on then
+        mic_on = false
+        try(frame.microphone.stop)
+    end
+    if photo then end_photo() end
+    inbox, outbox, press_deadline = {}, {}, nil
+    if was_busy or next(rows) then local_message('PHONE LOST', 'WAITING') end
+end
+
+local function step()
+    local linked = frame.bluetooth.is_connected()
+    if connected and not linked then phone_gone() end
+    connected = linked
+
+    while #inbox > 0 do
+        handle(table.remove(inbox, 1))
+    end
+
+    while #outbox > 0 do
+        local code = table.remove(outbox, 1)
+        if linked and send(string.char(BUTTON, code), 1) then
+            if code <= 3 then press_deadline = now() + 4 end
+        else
+            local_message('NO PHONE', 'CONNECTED')
+        end
+    end
+
+    if press_deadline and now() > press_deadline then
+        press_deadline = nil
+        local_message('NO ANSWER', 'FROM PHONE')
+    end
+    if message_until and now() > message_until then
+        message_until = nil
+        blank_lens()
+    end
+
+    if mic_on then pump_mic() end
+    if photo then pump_photo() end
+end
+
+local function send_battery()
+    local ok, level = try(frame.battery_level)
+    if ok and level then
+        send(string.char(BATTERY, math.max(0, math.min(100, math.floor(level)))), 0.5)
+    end
+end
+
+local function forget_callbacks()
+    frame.bluetooth.receive_callback(nil)
+    frame.button.single(nil)
+    frame.button.double(nil)
+    frame.button.long(nil)
+    pcall(frame.imu.tap_callback, nil)
+end
+
+local function run()
+    frame.bluetooth.receive_callback(function(data) inbox[#inbox + 1] = data end)
+    frame.button.single(queue_button(1))
+    frame.button.double(queue_button(2))
+    frame.button.long(queue_button(3))
+    local taps = { single = 4, double = 5, triple = 6 }
+    try(frame.imu.tap_callback, function(kind) outbox[#outbox + 1] = taps[kind] or 4 end)
+
+    try(frame.camera.power_save, true)
+    blank_lens()
+    send(string.char(READY, PROTOCOL) .. tostring(frame.FIRMWARE_VERSION), 2)
+
+    local next_battery = 0
+    while true do
+        step()
+        if connected and now() > next_battery then
+            send_battery()
+            next_battery = now() + 60
+        end
+        if mic_on or photo then
+            frame.sleep(0.004)
+        else
+            frame.sleep(0.04)
+        end
+    end
+end
+
+-- However it ends, nothing is left listening, looking or lit.
+local ok, err = pcall(run)
+pcall(forget_callbacks)
+pcall(frame.microphone.stop)
+pcall(frame.camera.power_save, true)
+pcall(blank_lens)
+if not ok and not tostring(err):find('interrupted$') then
+    pcall(notice, NOTICE_STOPPED, err)
+end

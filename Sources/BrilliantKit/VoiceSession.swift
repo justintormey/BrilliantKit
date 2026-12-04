@@ -1,0 +1,599 @@
+import AVFoundation
+import Foundation
+import Network
+import Observation
+
+/// Configuration for one conversation.
+public struct VoiceSessionConfig {
+    public var apiKey: String
+    public var voice: GeminiVoice
+    public var systemInstruction: String
+    /// Gemini Live model; nil uses the client default.
+    public var model: String?
+    /// The app's glasses. Used when they are ready; otherwise the iPhone's
+    /// microphone and speaker are used.
+    public var glasses: BrilliantManager?
+    /// The app's own tools, on top of the built-in ones.
+    public var functionDeclarations: [[String: Any]]
+    /// When false, replies are text only.
+    public var speaksReplies: Bool
+    /// The conversation ends by itself after this much quiet.
+    public var silenceLimit: TimeInterval
+
+    public init(
+        apiKey: String,
+        voice: GeminiVoice = .aoede,
+        systemInstruction: String,
+        model: String? = nil,
+        glasses: BrilliantManager? = nil,
+        functionDeclarations: [[String: Any]] = [],
+        speaksReplies: Bool = true,
+        silenceLimit: TimeInterval = 60
+    ) {
+        self.apiKey = apiKey
+        self.voice = voice
+        self.systemInstruction = systemInstruction
+        self.model = model
+        self.glasses = glasses
+        self.functionDeclarations = functionDeclarations
+        self.speaksReplies = speaksReplies
+        self.silenceLimit = silenceLimit
+    }
+}
+
+public enum VoiceSessionEnd: Equatable, Sendable {
+    case user
+    /// The user said they were done and the model understood.
+    case assistant
+    case silence
+    case failed(String)
+}
+
+/// One spoken conversation with Gemini, through the glasses or the iPhone.
+///
+/// Nothing is recorded or sent outside `start` and `end`. The model decides
+/// when to look through the camera and when the conversation is over, by
+/// calling tools; this code never matches words.
+@MainActor
+@Observable
+public final class VoiceSession {
+    public private(set) var isActive = false
+    /// Gemini is connected. Sound from before that is kept and sent once it is.
+    public private(set) var isConnected = false
+    /// The user's choice, kept while the glasses come and go. Use it to label a mute button.
+    public private(set) var isMuted = false
+    public private(set) var isListening = false
+    public private(set) var isSpeaking = false
+    public private(set) var isTakingPhoto = false
+    public private(set) var usesGlasses = false
+    /// A plain message about something going wrong right now.
+    public private(set) var notice: String?
+
+    public var onEvent: ((String) -> Void)?
+    public var onInputTranscript: ((String) -> Void)?
+    public var onOutputTranscript: ((String) -> Void)?
+    /// Calls to the app's own tools. Reply with `gemini.sendToolResponse`.
+    public var onToolCall: (([GeminiToolCall]) -> Void)?
+    public var onPhoto: ((Data) -> Void)?
+    public var onEnd: ((VoiceSessionEnd) -> Void)?
+
+    public let gemini = GeminiRealtimeClient()
+
+    public static let lookTool = "look"
+    public static let endTool = "end_conversation"
+
+    private let audio = SessionAudio()
+    private var config: VoiceSessionConfig?
+    private var glasses: BrilliantManager?
+    private var loop: Task<Void, Never>?
+    private var network: NWPathMonitor?
+    private var offline = false
+    /// Goes up with every start and end, so late work from an old conversation is ignored.
+    private var sessionID = 0
+
+    private var heldSound: Task<Void, Never>?
+    private var microphoneRate = 16000
+    private var unsentAudio = Data()
+    private let unsentLimit = 16000 * 2 * 15   // 15 seconds
+    private var photoTask: Task<Data, Error>?
+
+    private var lastActivity = Date()
+    private var endAfterReply = false
+    private var endRequestedAt = Date()
+    private var glassesLostAt: Date?
+
+    private var pager = LensPager()
+    private var lensMessage: (text: String, until: Date)?
+    private var lensRows: [LensRow]?
+
+    public init() {
+        gemini.resumesSessions = true
+        gemini.onEvent = { [weak self] in self?.log("Gemini: \($0)") }
+        gemini.onAudioReady = { [weak self] in self?.playReply() }
+        gemini.onInputTranscript = { [weak self] in self?.heardUser($0) }
+        gemini.onOutputTranscript = { [weak self] in self?.gotReply($0) }
+        gemini.onTurnComplete = { [weak self] in self?.pager.finish() }
+        gemini.onInterrupted = { [weak self] in self?.stopSpeaking() }
+        gemini.onToolCall = { [weak self] in self?.handle($0) }
+        gemini.onConnectionLost = { [weak self] in
+            self?.isConnected = false
+            self?.stopSpeaking()
+            self?.warn("Connection lost. Trying again.")
+        }
+        gemini.onReconnected = { [weak self] in self?.connected() }
+        gemini.onGaveUp = { [weak self] in
+            Task { await self?.end(.failed("Could not reach Gemini again.")) }
+        }
+        audio.onMicrophone = { [weak self] in self?.heard($0) }
+        audio.onPlaybackFinished = { [weak self] in
+            self?.isSpeaking = false
+            self?.lastActivity = Date()
+        }
+        audio.onLog = { [weak self] in self?.log($0) }
+    }
+
+    // MARK: - Start and end
+
+    public func start(config: VoiceSessionConfig) async throws {
+        guard !isActive else { return }
+        isActive = true   // Set before any await, so a second press cannot start another.
+        sessionID += 1
+        let id = sessionID
+
+        self.config = config
+        notice = nil
+        lastActivity = Date()
+        endAfterReply = false
+        glassesLostAt = nil
+        isMuted = false
+        unsentAudio = Data()
+        pager = LensPager()
+        pager.wordsPerSecond = config.speaksReplies ? 3 : 4
+        lensMessage = nil
+        lensRows = nil
+
+        glasses = config.glasses?.connectionState == .ready ? config.glasses : nil
+        usesGlasses = glasses != nil
+        watchNetwork()
+
+        do {
+            if let glasses {
+                try await startGlassesMicrophone(glasses)
+                guard isActive, sessionID == id else { return }
+                startLoop()
+                // Without sound the reply is still on the lens, so carry on.
+                if config.speaksReplies {
+                    do { try audio.start(microphone: false) } catch { log("No sound: \(error.localizedDescription)") }
+                }
+            } else {
+                guard await requestMicrophonePermission() else { throw VoiceSessionError.microphonePermissionDenied }
+                guard isActive, sessionID == id else { return }
+                try audio.start(microphone: true)
+                isListening = !isMuted
+                audio.tone()
+                startLoop()
+            }
+            guard isActive, sessionID == id else { return }
+
+            gemini.model = config.model ?? GeminiRealtimeClient.defaultModel
+            gemini.functionDeclarations = tools(for: config)
+            try await gemini.connect(
+                apiKey: config.apiKey, voice: config.voice, systemInstruction: config.systemInstruction
+            )
+        } catch {
+            guard isActive, sessionID == id else { return }   // Ended while connecting.
+            let reason = offline ? "No internet connection." : error.localizedDescription
+            await end(.failed(reason))
+            throw error
+        }
+        guard isActive, sessionID == id else { return }
+        connected()
+    }
+
+    public func end(_ reason: VoiceSessionEnd = .user) async {
+        guard isActive else { return }
+        isActive = false
+        sessionID += 1
+        log("Conversation ended: \(reason)")
+
+        loop?.cancel()
+        loop = nil
+        network?.cancel()
+        network = nil
+        photoTask?.cancel()
+        photoTask = nil
+        heldSound?.cancel()
+        heldSound = nil
+        isListening = false
+        isTakingPhoto = false
+        isSpeaking = false
+        isConnected = false
+        unsentAudio = Data()
+        audio.stop()
+
+        let glasses = self.glasses
+        self.glasses = nil
+        glasses?.onAudioData = nil
+        glasses?.onMicrophoneLost = nil
+        usesGlasses = false
+        config = nil
+        notice = nil
+
+        // The microphone goes off before anything that could take time.
+        if let glasses, glasses.connectionState == .ready {
+            try? await glasses.setMicrophoneEnabled(false)
+            if case .failed(let text) = reason {
+                // The phone has the whole story; the lens has room for one sentence.
+                let short = text.components(separatedBy: ". ")[0]
+                try? await glasses.show(LensLayout.message(short, color: .amber))
+                let id = sessionID
+                Task {
+                    try? await Task.sleep(for: .seconds(5))
+                    if sessionID == id { try? await glasses.clearDisplay() }
+                }
+            } else {
+                try? await glasses.clearDisplay()
+            }
+        }
+        await gemini.disconnect()
+        onEnd?(reason)
+    }
+
+    private func connected() {
+        isConnected = true
+        notice = nil
+        lensMessage = nil
+        lastActivity = Date()
+        let held = unsentAudio
+        unsentAudio = Data()
+        guard !held.isEmpty else { return }
+        heldSound = Task {
+            // Small pieces, the way live sound arrives.
+            var rest = held[...]
+            while !rest.isEmpty, !Task.isCancelled {
+                try? await gemini.sendAudio(Data(rest.prefix(6400)))
+                rest = rest.dropFirst(6400)
+            }
+        }
+    }
+
+    private func tools(for config: VoiceSessionConfig) -> [[String: Any]] {
+        var tools = config.functionDeclarations
+        if usesGlasses {
+            tools.append(GeminiRealtimeClient.functionDeclaration(
+                name: Self.lookTool,
+                description: "Take one photo with the camera in the user's glasses, to see what they are looking at. "
+                    + "Call this whenever answering needs you to see something in front of them. "
+                    + "The photo arrives just before the result."
+            ))
+        }
+        tools.append(GeminiRealtimeClient.functionDeclaration(
+            name: Self.endTool,
+            description: "End the conversation and turn the microphone off. "
+                + "Call this when the user makes it clear they are finished talking to you."
+        ))
+        return tools
+    }
+
+    // MARK: - Listening
+
+    private func startGlassesMicrophone(_ glasses: BrilliantManager) async throws {
+        glasses.haloMicrophoneRate = 16000
+        microphoneRate = glasses.microphoneRate
+        glasses.onAudioData = { [weak self] data in
+            guard let self else { return }
+            self.heard(self.microphoneRate == 8000 ? AudioUpsampler.upsample8kTo16k(data) : data)
+        }
+        glasses.onMicrophoneLost = { [weak self] _ in
+            Task { await self?.end(.failed("Another app took the glasses' microphone.")) }
+        }
+        guard !isMuted else { return }
+        let id = sessionID
+        try await glasses.setMicrophoneEnabled(true)
+        guard isActive, sessionID == id else { return }
+        if isMuted { try await glasses.setMicrophoneEnabled(false) } else { isListening = true }   // Muted meanwhile.
+    }
+
+    private func heard(_ pcm: Data) {
+        guard isActive, isListening else { return }
+        // The glasses (and iPhone) would hear the reply from a loud speaker and answer it.
+        if isSpeaking, audio.isLoud { return }
+        guard isConnected else {
+            unsentAudio.append(pcm)
+            if unsentAudio.count > unsentLimit {
+                unsentAudio = Data(unsentAudio.suffix(unsentLimit))
+            }
+            return
+        }
+        Task { try? await gemini.sendAudio(pcm) }
+    }
+
+    /// Mutes or unmutes without ending the conversation.
+    public func toggleMicrophone() {
+        guard isActive else { return }
+        isMuted.toggle()
+        isListening = !isMuted && glassesLostAt == nil
+        if isMuted {
+            unsentAudio = Data()
+            heldSound?.cancel()
+        }
+        lastActivity = Date()
+        if let glasses {
+            let on = isListening
+            Task { try? await glasses.setMicrophoneEnabled(on) }
+        }
+    }
+
+    public func requestMicrophonePermission() async -> Bool {
+        switch AVAudioApplication.shared.recordPermission {
+        case .granted: return true
+        case .undetermined: return await AVAudioApplication.requestRecordPermission()
+        default: return false
+        }
+    }
+
+    private func heardUser(_ text: String) {
+        lastActivity = Date()
+        if pager.isFinished { pager.clear() }
+        onInputTranscript?(text)
+    }
+
+    // MARK: - Replying
+
+    private func gotReply(_ text: String) {
+        lastActivity = Date()
+        if usesGlasses { pager.add(text) }
+        onOutputTranscript?(text)
+    }
+
+    private func playReply() {
+        while let chunk = gemini.getResponseAudioChunk() {
+            guard config?.speaksReplies == true, audio.isRunning else { continue }
+            audio.play(chunk)
+            isSpeaking = audio.isPlaying
+        }
+        lastActivity = Date()
+    }
+
+    /// Cuts the current reply short.
+    public func stopSpeaking() {
+        gemini.stopResponseAudio()
+        audio.stopPlaying()
+        isSpeaking = false
+        pager.clear()
+    }
+
+    // MARK: - Tools
+
+    private func handle(_ calls: [GeminiToolCall]) {
+        lastActivity = Date()
+        var forApp: [GeminiToolCall] = []
+        for call in calls {
+            switch call.name {
+            case Self.lookTool:
+                Task { await answerLook(call) }
+            case Self.endTool:
+                endAfterReply = true
+                endRequestedAt = Date()
+                Task { try? await gemini.sendToolResponse(id: call.id, name: call.name, result: ["status": "ending"]) }
+            default:
+                forApp.append(call)
+            }
+        }
+        if !forApp.isEmpty { onToolCall?(forApp) }
+    }
+
+    private func answerLook(_ call: GeminiToolCall) async {
+        let id = sessionID
+        let result: [String: Any]
+        do {
+            let photo = try await photograph()
+            guard sessionID == id else { return }
+            try await gemini.sendPhoto(photo)
+            result = ["status": "The photo was just sent. Answer from what it shows."]
+        } catch {
+            guard sessionID == id else { return }
+            log("Photo failed: \(error.localizedDescription)")
+            flash("PHOTO FAILED")
+            result = ["error": "\(error.localizedDescription) You did not see anything. Tell the user the photo failed. Do not guess what is there."]
+        }
+        try? await gemini.sendToolResponse(id: call.id, name: call.name, result: result)
+    }
+
+    /// Takes a photo because the user asked with the button, and tells Gemini about it.
+    public func takePhoto() async {
+        guard isActive, usesGlasses else { return }
+        let id = sessionID
+        lastActivity = Date()
+        do {
+            let photo = try await photograph()
+            guard sessionID == id else { return }
+            guard isConnected else { throw GeminiError.notConnected }
+            try await gemini.sendPhoto(photo)
+            try await gemini.sendRealtimeText("I just took this photo of what I'm looking at. Tell me about it, or use it for what we were discussing.")
+        } catch {
+            guard sessionID == id else { return }
+            log("Photo failed: \(error.localizedDescription)")
+            flash("PHOTO FAILED")
+            notice = error.localizedDescription
+        }
+    }
+
+    /// Two requests at once share one photo.
+    private func photograph() async throws -> Data {
+        if let photoTask { return try await photoTask.value }
+        guard let glasses else { throw BrilliantError.notConnected }
+        let id = sessionID
+        isTakingPhoto = true
+        let task = Task { try await glasses.takePhoto() }
+        photoTask = task
+        defer {
+            if sessionID == id {
+                photoTask = nil
+                isTakingPhoto = false
+                lastActivity = Date()
+            }
+        }
+        let photo = try await task.value
+        if sessionID == id { onPhoto?(photo) }
+        return photo
+    }
+
+    // MARK: - Several times a second
+
+    private func startLoop() {
+        loop?.cancel()
+        loop = Task { [weak self] in
+            while !Task.isCancelled {
+                await self?.tick()
+                try? await Task.sleep(for: .milliseconds(120))
+            }
+        }
+    }
+
+    private func tick() async {
+        guard isActive, let config else { return }
+        let now = Date()
+        // Moves on even when there is no lens to draw, because an unfinished
+        // reply keeps the conversation, and the microphone, open.
+        _ = pager.rows(at: now)
+        if isSpeaking || isTakingPhoto || !(pager.isEmpty || pager.isFinished) { lastActivity = now }
+
+        if endAfterReply, !isSpeaking, pager.isEmpty || pager.isFinished,
+           now.timeIntervalSince(lastActivity) > 1.5, now.timeIntervalSince(endRequestedAt) > 2 {
+            await end(.assistant)
+            return
+        }
+        if now.timeIntervalSince(lastActivity) > config.silenceLimit {
+            await end(.silence)
+            return
+        }
+        if !isConnected, notice == nil, now.timeIntervalSince(lastActivity) > 4 {
+            warn("Still connecting.")
+        }
+        await followGlasses(now)
+        await drawLens(now)
+    }
+
+    private func followGlasses(_ now: Date) async {
+        guard let glasses = config?.glasses, usesGlasses else { return }
+        if glasses.connectionState != .ready {
+            if glassesLostAt == nil {
+                glassesLostAt = now
+                isListening = false
+                notice = "The glasses disconnected. Reconnecting."
+                log("Glasses lost")
+            } else if now.timeIntervalSince(glassesLostAt!) > 30 {
+                await end(.failed("The glasses did not come back."))
+            }
+        } else if glassesLostAt != nil {
+            glassesLostAt = nil
+            lensRows = nil
+            lastActivity = now
+            do {
+                try await startGlassesMicrophone(glasses)
+                notice = nil
+            } catch {
+                log("Microphone did not restart: \(error.localizedDescription)")
+                glassesLostAt = now
+            }
+        }
+    }
+
+    private func drawLens(_ now: Date) async {
+        guard let glasses, glasses.connectionState == .ready, glasses.isHalo else { return }
+        let rows = lens(at: now)
+        guard rows != lensRows else { return }
+        do {
+            try await glasses.show(rows)
+            lensRows = rows
+        } catch {
+            log("Lens: \(error.localizedDescription)")
+        }
+    }
+
+    func lens(at now: Date) -> [LensRow] {
+        var rows: [LensRow] = []
+        if isTakingPhoto {
+            rows.append(LensLayout.status("PHOTO", color: .amber))
+        } else if isListening {
+            rows.append(LensLayout.status("LISTENING", color: .blue))
+        } else {
+            rows.append(LensLayout.status("MIC OFF", color: .grey))
+        }
+        let reply = pager.rows(at: now)
+        if let message = lensMessage, message.until > now {
+            rows += LensLayout.message(message.text, color: .amber)
+        } else {
+            rows += LensLayout.body(reply)
+        }
+        return rows
+    }
+
+    /// A problem that lasts until something clears it.
+    private func warn(_ text: String) {
+        guard isActive else { return }
+        notice = text
+        lensMessage = (text, .distantFuture)
+    }
+
+    private func flash(_ text: String) {
+        lensMessage = (text, Date().addingTimeInterval(3))
+    }
+
+    private func watchNetwork() {
+        offline = false
+        let monitor = NWPathMonitor()
+        network = monitor
+        monitor.pathUpdateHandler = { [weak self] path in
+            let offline = path.status != .satisfied
+            Task { @MainActor in
+                guard let self, self.isActive, self.network === monitor, offline != self.offline else { return }
+                self.offline = offline
+                if offline {
+                    self.warn("No internet.")
+                } else if self.isConnected {
+                    self.notice = nil
+                    self.lensMessage = nil
+                }
+            }
+        }
+        monitor.start(queue: .main)
+    }
+
+    /// 16 kHz PCM16 from the iPhone's microphone. Runs on the audio thread.
+    nonisolated static func makePCM16(from buffer: AVAudioPCMBuffer) -> Data {
+        let frames = Int(buffer.frameLength)
+        let rate = buffer.format.sampleRate
+        guard rate > 0, let samples = buffer.floatChannelData?[0] else { return Data() }
+        let step = rate / 16000
+        let count = Int(Double(frames) / step)
+        var data = Data(capacity: count * 2)
+        for i in 0..<count {
+            let index = Int(Double(i) * step)
+            guard index < frames else { break }
+            let sample = Int16(max(-1, min(1, samples[index])) * 32767)
+            withUnsafeBytes(of: sample.littleEndian) { data.append(contentsOf: $0) }
+        }
+        return data
+    }
+
+    private func log(_ message: String) {
+        #if DEBUG
+        print("[VoiceSession] \(message)")
+        #endif
+        onEvent?(message)
+    }
+}
+
+public enum VoiceSessionError: Error, LocalizedError {
+    case microphonePermissionDenied
+    case microphoneUnavailable
+
+    public var errorDescription: String? {
+        switch self {
+        case .microphonePermissionDenied: return "Microphone access is off. Turn it on in Settings > Privacy & Security > Microphone."
+        case .microphoneUnavailable: return "The iPhone's microphone is not available right now."
+        }
+    }
+}

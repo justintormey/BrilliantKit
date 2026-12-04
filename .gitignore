@@ -1,0 +1,14 @@
+.DS_Store
+/.build
+/.swiftpm
+/Packages
+xcuserdata/
+DerivedData/
+*.xcodeproj
+
+# Local working notes
+/history.md
+/.agents/
+/.claude/
+/openspec/*
+!/openspec/specs/

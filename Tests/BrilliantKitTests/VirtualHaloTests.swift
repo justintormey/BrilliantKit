@@ -1,0 +1,293 @@
+import Network
+import XCTest
+@testable import BrilliantKit
+
+/// The real Swift code and the real `halo_app.lua`, joined by
+/// `Tools/halo-emulator/run.sh`. Skipped when that is not running.
+@MainActor
+final class VirtualHaloTests: XCTestCase {
+    private var manager: BrilliantManager!
+    private var session: VoiceSession!
+    private var ended: [VoiceSessionEnd] = []
+    private var photos: [Data] = []
+
+    private func control(_ port: UInt16, _ command: [String: Any]) async throws -> [String: Any] {
+        let body = try JSONSerialization.data(withJSONObject: command) + Data("\n".utf8)
+        let link = NWConnection(host: "127.0.0.1", port: .init(rawValue: port)!, using: .tcp)
+        link.start(queue: .global())
+        defer { link.cancel() }
+        try await withCheckedThrowingContinuation { (done: CheckedContinuation<Void, Error>) in
+            link.send(content: body, completion: .contentProcessed { $0.map(done.resume(throwing:)) ?? done.resume() })
+        }
+        var reply = Data()
+        while reply.last != 0x0A {
+            reply += try await withCheckedThrowingContinuation { (done: CheckedContinuation<Data, Error>) in
+                link.receive(minimumIncompleteLength: 1, maximumLength: 1 << 20) { data, _, _, error in
+                    if let data { done.resume(returning: data) } else { done.resume(throwing: error ?? BrilliantError.timeout) }
+                }
+            }
+        }
+        return try JSONSerialization.jsonObject(with: reply) as? [String: Any] ?? [:]
+    }
+
+    private func halo(_ command: [String: Any], pair: UInt16 = 18765) async throws -> [String: Any] {
+        try await control(pair + 1000, command)
+    }
+    private func gemini(_ command: [String: Any]) async throws -> [String: Any] { try await control(19770, command) }
+
+    private func until(
+        _ what: String, seconds: Double = 8, file: StaticString = #filePath, line: UInt = #line,
+        _ check: () async throws -> Bool
+    ) async throws {
+        let end = Date().addingTimeInterval(seconds)
+        while Date() < end {
+            if try await check() { return }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTFail("Never happened: \(what)", file: file, line: line)
+    }
+
+    private func saveLens(_ name: String) async throws {
+        let lens = try await halo(["lens": true])
+        XCTAssertEqual(lens["outside"] as? Int, 0, "\(name) has pixels outside the circle")
+        guard let png = (lens["png"] as? String).flatMap({ Data(base64Encoded: $0) }) else { return }
+        let picture = XCTAttachment(data: png, uniformTypeIdentifier: "public.png")
+        picture.name = name
+        picture.lifetime = .keepAlways
+        add(picture)
+        if let folder = ProcessInfo.processInfo.environment["LENS_PICTURES"] {
+            try? png.write(to: URL(fileURLWithPath: folder).appendingPathComponent("\(name).png"))
+        }
+    }
+
+    override func setUp() async throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["VIRTUAL_HALO"] != nil, "run Tools/halo-emulator/run.sh")
+        _ = try await gemini(["refuse": "", "reset": true])
+        manager = BrilliantManager(
+            defaults: UserDefaults(suiteName: UUID().uuidString)!,
+            transport: EmulatorTransport(ports: [18765, 18766])
+        )
+        manager.settleTime = .milliseconds(200)
+        session = VoiceSession()
+        session.gemini.endpoint = URL(string: "ws://127.0.0.1:18770")!
+        session.onEnd = { [unowned self] in ended.append($0) }
+        session.onPhoto = { [unowned self] in photos.append($0) }
+    }
+
+    override func tearDown() async throws {
+        await session?.end()
+        manager?.disconnect()
+        try await Task.sleep(for: .milliseconds(300))
+    }
+
+    private func connect() async {
+        await manager.connectAndPrepare()
+        manager.choose(EmulatorTransport.glasses(port: 18765))
+        await manager.connectAndPrepare(timeout: 20)
+        XCTAssertEqual(manager.connectionState, .ready, manager.problem ?? "")
+    }
+
+    private func startTalking(voice: Bool = true, silence: TimeInterval = 60) async throws {
+        try await session.start(config: VoiceSessionConfig(
+            apiKey: "test", systemInstruction: "test", glasses: manager, speaksReplies: voice, silenceLimit: silence
+        ))
+        XCTAssertTrue(session.isConnected)
+    }
+
+    func testTwoVirtualPairsAreOffered() async {
+        await manager.connectAndPrepare()
+        XCTAssertEqual(manager.connectionState, .choosing)
+        XCTAssertEqual(manager.nearby.count, 2)
+    }
+
+    func testWholeConversation() async throws {
+        await connect()
+        let idle = try await halo(["state": true])
+        XCTAssertEqual(idle["mic"] as? Bool, false)
+
+        try await startTalking()
+        try await until("microphone on") { (try await self.halo(["state": true])["mic"] as? Bool) == true }
+        try await until("LISTENING on the lens") { (try await self.halo(["lens": true])["rows"] as? [Int]) == [32] }
+        try await saveLens("1-listening")
+
+        let sound = Data(repeating: 7, count: 32000)
+        _ = try await halo(["mic": sound.base64EncodedString()])
+        try await until("sound reached Gemini") { (try await self.gemini(["log": true])["audio_bytes"] as? Int) == 32000 }
+
+        _ = try await gemini(["tool": "look"])
+        try await until("photo reached Gemini") { (try await self.gemini(["log": true])["tool_results"] as? [Any])?.count == 1 }
+        let log = try await gemini(["log": true])
+        XCTAssertEqual(log["photos"] as? [Int], photos.map(\.count))
+        XCTAssertEqual(photos.count, 1)
+        let result = (log["tool_results"] as? [[String: Any]])?.first
+        XCTAssertEqual(result?["name"] as? String, "look")
+        XCTAssertNil((result?["response"] as? [String: Any])?["error"])
+
+        _ = try await gemini(["say": "That is a three quarter inch brass compression elbow. The hardware store on Main has them."])
+        try await until("the answer on the lens") { (try await self.halo(["lens": true])["rows"] as? [Int])?.count ?? 0 >= 5 }
+        try await saveLens("2-answer")
+
+        _ = try await gemini(["tool": "end_conversation"])
+        try await until("the conversation ended", seconds: 20) { self.ended == [.assistant] }
+        try await until("microphone off and lens dark") {
+            let mic = try await self.halo(["state": true])["mic"] as? Bool
+            let lit = try await self.halo(["lens": true])["lit"] as? Int
+            return mic == false && lit == 0
+        }
+        let state = try await halo(["state": true])
+        XCTAssertEqual(state["camera"] as? Bool, false)
+
+        let before = try await gemini(["log": true])["audio_bytes"] as? Int
+        _ = try await halo(["mic": sound.base64EncodedString()])
+        try await Task.sleep(for: .seconds(1))
+        let after = try await gemini(["log": true])["audio_bytes"] as? Int
+        XCTAssertEqual(before, after, "sound left the glasses after the conversation")
+    }
+
+    func testFailedPhotoTellsGeminiNotToGuess() async throws {
+        await connect()
+        try await startTalking()
+        _ = try await halo(["camera_error": true])
+        _ = try await gemini(["tool": "look"])
+        try await until("an error result") { (try await self.gemini(["log": true])["tool_results"] as? [Any])?.count == 1 }
+        let log = try await gemini(["log": true])
+        let response = (log["tool_results"] as? [[String: Any]])?.first?["response"] as? [String: Any]
+        XCTAssertTrue((response?["error"] as? String)?.contains("Do not guess") == true)
+        XCTAssertEqual((log["photos"] as? [Int])?.count, 0)
+        try await until("PHOTO FAILED on the lens") { (try await self.halo(["lens": true])["rows"] as? [Int])?.count ?? 0 >= 2 }
+        try await saveLens("3-photo-failed")
+    }
+
+    func testDoublePressPhoto() async throws {
+        await connect()
+        try await startTalking()
+        manager.onButtonDouble = { [unowned self] in Task { await self.session.takePhoto() } }
+        _ = try await halo(["button": "double"])
+        try await until("photo and text") { (try await self.gemini(["log": true])["texts"] as? [Any])?.count == 1 }
+        XCTAssertEqual(photos.count, 1)
+    }
+
+    func testTextOnlyStillShowsTheWholeAnswer() async throws {
+        await connect()
+        try await startTalking(voice: false)
+        var heard = ""
+        session.onOutputTranscript = { heard += $0 }
+        _ = try await gemini(["say": "Yes. It opens at nine."])
+        try await until("text") { heard == "Yes. It opens at nine." }
+        XCTAssertFalse(session.isSpeaking)
+        try await until("the answer on the lens") { (try await self.halo(["lens": true])["rows"] as? [Int])?.count == 3 }
+    }
+
+    func testQuietEndsTheConversation() async throws {
+        await connect()
+        try await startTalking(silence: 2)
+        try await until("ended by silence") { self.ended == [.silence] }
+        try await until("microphone off") { (try await self.halo(["state": true])["mic"] as? Bool) == false }
+    }
+
+    func testLosingGeminiIsShownAndRecovers() async throws {
+        await connect()
+        try await startTalking()
+        _ = try await gemini(["close": true])
+        try await until("a message within 5 seconds", seconds: 5) { self.session.notice != nil }
+        try await until("reconnected") { self.session.isConnected && self.session.notice == nil }
+        let setups = try await gemini(["log": true])["setups"] as? [[String: Any]]
+        XCTAssertEqual(setups?.count, 2)
+        XCTAssertEqual((setups?.last?["sessionResumption"] as? [String: Any])?["handle"] as? String, "handle-1")
+        XCTAssertTrue(session.isActive)
+    }
+
+    func testLosingTheGlassesIsShownAndRecovers() async throws {
+        await connect()
+        try await startTalking()
+        _ = try await halo(["drop": true])
+        try await until("a message within 5 seconds", seconds: 5) { self.session.notice != nil }
+        try await until("listening again", seconds: 15) { self.session.isListening && self.session.notice == nil }
+        try await until("the glasses' microphone back on") { (try await self.halo(["state": true])["mic"] as? Bool) == true }
+    }
+
+    func testMuteSurvivesLosingTheGlasses() async throws {
+        await connect()
+        try await startTalking()
+        session.toggleMicrophone()
+        try await until("muted") { (try await self.halo(["state": true])["mic"] as? Bool) == false }
+        _ = try await halo(["drop": true])
+        try await until("noticed the drop", seconds: 5) { self.session.notice != nil }
+        try await until("back again", seconds: 15) { self.manager.connectionState == .ready && self.session.notice == nil }
+        try await Task.sleep(for: .seconds(1))
+        XCTAssertFalse(session.isListening)
+        let mic = try await halo(["state": true])["mic"] as? Bool
+        XCTAssertEqual(mic, false)
+        session.toggleMicrophone()
+        try await until("unmuted") { (try await self.halo(["state": true])["mic"] as? Bool) == true }
+        XCTAssertTrue(session.isListening)
+    }
+
+    func testMutingDropsSoundNotYetSent() async throws {
+        await connect()
+        try await startTalking()
+        _ = try await gemini(["refuse": "wait"])
+        _ = try await gemini(["close": true])
+        try await until("Gemini gone") { !self.session.isConnected }
+        _ = try await halo(["mic": Data(repeating: 7, count: 32000).base64EncodedString()])
+        try await Task.sleep(for: .milliseconds(700))
+        session.toggleMicrophone()
+        _ = try await gemini(["refuse": ""])
+        try await until("reconnected", seconds: 20) { self.session.isConnected }
+        try await Task.sleep(for: .seconds(1))
+        let sent = try await gemini(["log": true])["audio_bytes"] as? Int
+        XCTAssertEqual(sent, 0)
+    }
+
+    func testMutingStopsHeldSoundOnItsWay() async throws {
+        await connect()
+        try await startTalking()
+        _ = try await gemini(["refuse": "wait"])
+        _ = try await gemini(["close": true])
+        try await until("Gemini gone") { !self.session.isConnected }
+        // 12 seconds of speech, as the glasses would deliver it.
+        manager.onAudioData?(Data(repeating: 7, count: 384_000))
+        session.gemini.onReconnected = { [session, old = session.gemini.onReconnected] in
+            old?()
+            session?.toggleMicrophone()
+        }
+        _ = try await gemini(["refuse": ""])
+        try await until("reconnected", seconds: 20) { self.session.isConnected }
+        try await Task.sleep(for: .seconds(2))
+        XCTAssertTrue(session.isMuted)
+        let sent = try await gemini(["log": true])["audio_bytes"] as? Int
+        XCTAssertEqual(sent, 0)
+    }
+
+    func testMuteChosenWhileTheGlassesAreAway() async throws {
+        await connect()
+        try await startTalking()
+        _ = try await halo(["drop": true])
+        try await until("noticed the drop", seconds: 5) { self.session.notice != nil }
+        XCTAssertFalse(session.isMuted, "losing the glasses is not muting")
+        session.toggleMicrophone()
+        XCTAssertTrue(session.isMuted)
+        session.toggleMicrophone()
+        XCTAssertFalse(session.isMuted)
+        try await until("listening again", seconds: 15) { self.session.isListening }
+    }
+
+    func testRefusedKeyGivesTheReasonAndCanBeRetried() async throws {
+        await connect()
+        _ = try await gemini(["refuse": "API key not valid."])
+        do {
+            try await startTalking()
+            XCTFail("should have thrown")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("API key not valid"), error.localizedDescription)
+        }
+        XCTAssertFalse(session.isActive)
+        try await until("only the reason on the lens") {
+            let rows = try await self.halo(["lens": true])["rows"] as? [Int] ?? []
+            return !rows.isEmpty && !rows.contains(32)
+        }
+        try await saveLens("4-refused")
+        _ = try await gemini(["refuse": ""])
+        try await startTalking()
+    }
+}

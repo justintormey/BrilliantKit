@@ -1,0 +1,81 @@
+# BrilliantKit
+
+A Swift package for building iPhone apps for Brilliant Labs **Halo** glasses: connect, show text, hear the microphone, take photos, and hold a spoken conversation with Google's Gemini Live. No third-party dependencies.
+
+Unofficial. Not affiliated with or endorsed by Brilliant Labs or Google; product names belong to their owners.
+
+## Status
+
+Version 0.7.2. It passes its tests in Brilliant's Halo emulator and against a stand-in for Gemini. **It has not yet run on a real Halo or held a conversation with the real Gemini service.** The API may change before 1.0.
+
+- Not working yet: sound through Halo's own speakers (replies play through the iPhone), and drawing bitmaps on Halo.
+- Frame: the code is here but untested since 0.7.0, and your app must supply six Lua files that are not included: `data.min`, `battery.min`, `camera.min`, `code.min`, `plain_text.min` and `frame_app.min`. They are CitizenOneX's work: `frame_app.min` is in [frame_realtime_gemini_voicevision](https://github.com/brilliantlabsAR/frame_realtime_gemini_voicevision), the rest in the Flutter package [frame_msg](https://pub.dev/packages/frame_msg).
+
+## Use it
+
+iOS 17 or newer, Xcode 16 or newer.
+
+```swift
+.package(url: "https://github.com/justintormey/BrilliantKit", from: "0.7.2")
+```
+
+Your app's Info.plist needs `NSBluetoothAlwaysUsageDescription` and `NSMicrophoneUsageDescription`; iOS stops the app without them. To keep working with the phone locked, add the background modes `audio` and `bluetooth-central`.
+
+```swift
+import BrilliantKit
+import SwiftUI
+
+struct TalkView: View {
+    let apiKey: String
+    @State private var glasses = BrilliantManager()
+    @State private var session = VoiceSession()
+
+    var body: some View {
+        Form {
+            GlassesStatusSection(glasses: glasses)   // Find, choose and connect a pair.
+            Button("Say hello") { Task { try? await glasses.displayText("Hello") } }
+            Button(session.isActive ? "End" : "Talk") {
+                Task {
+                    if session.isActive { return await session.end() }
+                    try? await session.start(config: VoiceSessionConfig(
+                        apiKey: apiKey, systemInstruction: "Answer in one or two sentences.", glasses: glasses
+                    ))
+                }
+            }
+        }
+    }
+}
+```
+
+[Athena](https://github.com/justintormey/athena) is a complete app built on it.
+
+| Type | Purpose |
+|---|---|
+| `BrilliantManager` | Finds, connects to and drives the glasses. The user picks a pair once; only that one is used afterwards. |
+| `VoiceSession` | One spoken conversation through the glasses or the iPhone: microphone, reply on the lens, photos when the model asks. |
+| `GeminiRealtimeClient` | Client for the Gemini Live API, with tools and reconnects. |
+| `LensLayout`, `LensPager` | Fit text to Halo's round screen and reveal it at reading speed. |
+| `GlassesStatusSection`, `GlassesStatusPill` | Ready-made SwiftUI for connecting and status. |
+| `AudioUpsampler` | Converts PCM between 8, 16 and 24 kHz. |
+
+The default Gemini model is a preview that Google plans to shut down on March 31, 2027. Set `VoiceSessionConfig.model` to use another.
+
+## Privacy and keys
+
+During a conversation, `VoiceSession` sends microphone sound, photos and your instructions to Google. Outside one it sends nothing. Tell your users, and read [Google's Gemini API terms](https://ai.google.dev/gemini-api/terms): on the free tier people at Google may read what is sent, and there are rules about age and region.
+
+Never build a key into an app. Let each user enter their own and keep it in the Keychain. Google's short-lived tokens are not supported yet.
+
+## Test without glasses
+
+```
+Tools/halo-emulator/run.sh
+```
+
+It runs the glasses program in Brilliant's emulator, then the Swift code against a virtual Halo and a stand-in Gemini. It needs Python 3.10 or newer and an iPhone simulator. The emulator does not copy pairing, radio timing, memory limits or real sound, so passing is not proof on glasses. `swift build` does not work, because the package is for iOS only; use `xcodebuild -scheme BrilliantKit`.
+
+How it works and why: [docs/design.md](docs/design.md).
+
+## License
+
+[MIT](LICENSE), except the parts derived from CitizenOneX's BSD-licensed work, listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). An app that includes BrilliantKit must carry that notice.
