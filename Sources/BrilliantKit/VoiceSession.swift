@@ -100,6 +100,8 @@ public final class VoiceSession {
     private var lastActivity = Date()
     private var endAfterReply = false
     private var endRequestedAt = Date()
+    /// The latest words of the reply to what the user last said. Nil until there are some.
+    private var repliedAt: Date?
     private var glassesLostAt: Date?
 
     private var pager = LensPager()
@@ -144,6 +146,7 @@ public final class VoiceSession {
         notice = nil
         lastActivity = Date()
         endAfterReply = false
+        repliedAt = nil
         glassesLostAt = nil
         isMuted = false
         unsentAudio = Data()
@@ -264,7 +267,7 @@ public final class VoiceSession {
                 name: Self.lookTool,
                 description: "Take one photo with the camera in the user's glasses, to see what they are looking at. "
                     + "Call this whenever answering needs you to see something in front of them. "
-                    + "The photo arrives just before the result."
+                    + "The photo comes with the result."
             ))
         }
         tools.append(GeminiRealtimeClient.functionDeclaration(
@@ -335,6 +338,7 @@ public final class VoiceSession {
     private func heardUser(_ text: String) {
         lastActivity = Date()
         if pager.isFinished { pager.clear() }
+        if !endAfterReply { repliedAt = nil }
         onInputTranscript?(text)
     }
 
@@ -342,6 +346,7 @@ public final class VoiceSession {
 
     private func gotReply(_ text: String) {
         lastActivity = Date()
+        repliedAt = lastActivity
         if usesGlasses { pager.add(text) }
         onOutputTranscript?(text)
     }
@@ -375,7 +380,10 @@ public final class VoiceSession {
             case Self.endTool:
                 endAfterReply = true
                 endRequestedAt = Date()
-                Task { try? await gemini.sendToolResponse(id: call.id, name: call.name, result: ["status": "ending"]) }
+                // After a goodbye, an answer to this would only make it say goodbye again.
+                if repliedAt == nil {
+                    Task { try? await gemini.sendToolResponse(id: call.id, name: call.name, result: ["status": "ending"]) }
+                }
             default:
                 forApp.append(call)
             }
@@ -386,18 +394,18 @@ public final class VoiceSession {
     private func answerLook(_ call: GeminiToolCall) async {
         let id = sessionID
         let result: [String: Any]
+        var photo: Data?
         do {
-            let photo = try await photograph()
+            photo = try await photograph()
             guard sessionID == id else { return }
-            try await gemini.sendPhoto(photo)
-            result = ["status": "The photo was just sent. Answer from what it shows."]
+            result = ["status": "Here is the photo. Answer from what it shows."]
         } catch {
             guard sessionID == id else { return }
             log("Photo failed: \(error.localizedDescription)")
             flash("PHOTO FAILED")
             result = ["error": "\(error.localizedDescription) You did not see anything. Tell the user the photo failed. Do not guess what is there."]
         }
-        try? await gemini.sendToolResponse(id: call.id, name: call.name, result: result)
+        try? await gemini.sendToolResponse(id: call.id, name: call.name, result: result, photo: photo)
     }
 
     /// Takes a photo because the user asked with the button, and tells Gemini about it.
@@ -408,9 +416,7 @@ public final class VoiceSession {
         do {
             let photo = try await photograph()
             guard sessionID == id else { return }
-            guard isConnected else { throw GeminiError.notConnected }
-            try await gemini.sendPhoto(photo)
-            try await gemini.sendRealtimeText("I just took this photo of what I'm looking at. Tell me about it, or use it for what we were discussing.")
+            try await gemini.ask(about: photo, "I just took this photo of what I'm looking at. Tell me about it, or use it for what we were discussing.")
         } catch {
             guard sessionID == id else { return }
             log("Photo failed: \(error.localizedDescription)")
@@ -454,6 +460,8 @@ public final class VoiceSession {
     private func tick() async {
         guard isActive, let config else { return }
         let now = Date()
+        // An unanswered tool call can leave the goodbye without its turn-complete.
+        if endAfterReply, let repliedAt, now.timeIntervalSince(repliedAt) > 1.5 { pager.finish() }
         // Moves on even when there is no lens to draw, because an unfinished
         // reply keeps the conversation, and the microphone, open.
         _ = pager.rows(at: now)

@@ -5,6 +5,7 @@
       {"button": "single"}           press ("single", "double", "long")
       {"tap": "double"}
       {"mic": "<base64 PCM>"}        sound for the microphone
+      {"picture": "<base64 image>"}  what the camera sees
       {"camera_error": true}         the next photo fails
       {"drop": true}                 cut the link
       {"lens": true}                 reply: what is lit, and a PNG
@@ -95,6 +96,8 @@ class Glasses:
             self.emu.inject_imu_tap(command["tap"])
         if "mic" in command:
             self.emu.inject_microphone_data(base64.b64decode(command["mic"]))
+        if "picture" in command:
+            self.emu.set_camera_image(base64.b64decode(command["picture"]))
         if "camera_error" in command:
             self.emu.inject_camera_capture_error()
         if "drop" in command and self.client:
@@ -154,12 +157,15 @@ def serve(port):
 
     class Controls(socketserver.StreamRequestHandler):
         def handle(self):
-            for line in self.rfile:
-                try:
-                    reply = glasses.control(json.loads(line))
-                except Exception as error:
-                    reply = {"error": repr(error)}
-                self.wfile.write(json.dumps(reply).encode() + b"\n")
+            try:
+                for line in self.rfile:
+                    try:
+                        reply = glasses.control(json.loads(line))
+                    except Exception as error:
+                        reply = {"error": repr(error)}
+                    self.wfile.write(json.dumps(reply).encode() + b"\n")
+            except ConnectionError:
+                pass
 
     socketserver.ThreadingTCPServer.allow_reuse_address = True
     socketserver.ThreadingTCPServer.daemon_threads = True

@@ -21,6 +21,14 @@ Requirements for Halo are in [openspec/specs/halo-glasses](../openspec/specs/hal
 - Speaker audio is raw PCM or LC3 on `7a230005` with no header. The glasses program does not start the speaker yet.
 - Holding the button for 2 seconds turns the glasses off.
 
+## Photos and Gemini
+
+Measured against the real service on 2026-12-04, with a picture of a sign whose text changed each time:
+
+- When the model calls `look`, the photo has to be inside the tool result, as `functionResponse.parts`. `gemini-4-live` then read the sign in 16 of 16 tries. With the photo in the live stream or in its own turn just before the result, it read none in 12 tries, and usually said it could not see.
+- `gemini-2.5-flash-native-audio-preview-12-2025` gave much the same made-up answer whatever the photo showed, in all five arrangements tried.
+- When the user takes the photo, it has to be in the same turn as the question. A photo in the live stream with a question straight after got no answer from either model.
+
 ## Sound
 
 `haloMicrophoneRate` defaults to 8000 for apps that convert the sound themselves. `VoiceSession` asks for 16000, which is what Gemini takes.

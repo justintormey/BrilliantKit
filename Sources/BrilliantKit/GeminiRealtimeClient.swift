@@ -14,7 +14,8 @@ public final class GeminiRealtimeClient {
 
     /// Gemini Live model. Override before calling `connect` to change models.
     public var model = GeminiRealtimeClient.defaultModel
-    public nonisolated static let defaultModel = "gemini-2.5-flash-native-audio-preview-12-2025"
+    /// Not gemini-2.5-flash-native-audio: asked to look, it ignores the photo and makes something up.
+    public nonisolated static let defaultModel = "gemini-4-live"
 
     /// Where the Live API is. Tests point this at a local stand-in.
     public var endpoint = URL(string: "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent")!
@@ -174,7 +175,8 @@ public final class GeminiRealtimeClient {
         try await sendJSON(payload)
     }
 
-    /// Send photo data (JPEG).
+    /// Adds a photo (JPEG) to the live stream, for the model to notice if it comes up.
+    /// To ask about a photo use `ask(about:_:)`; to answer a tool with one, `sendToolResponse`.
     public func sendPhoto(_ jpegData: Data) async throws {
         guard isConnected && isSetupComplete else {
             logEvent("Cannot send photo: not connected or setup incomplete")
@@ -189,6 +191,18 @@ public final class GeminiRealtimeClient {
         ]
         try await sendJSON(payload)
         logEvent("Photo sent to Gemini")
+    }
+
+    /// Asks about a photo. Sent as one turn, because a photo put in the live stream
+    /// just before a question gets no answer.
+    public func ask(about jpegData: Data, _ text: String) async throws {
+        guard isConnected && isSetupComplete else { throw GeminiError.notConnected }
+        let photo: [String: Any] = ["inlineData": ["mimeType": "image/jpeg", "data": jpegData.base64EncodedString()]]
+        try await sendJSON(["clientContent": [
+            "turns": [["role": "user", "parts": [photo, ["text": text]]]],
+            "turnComplete": true
+        ]])
+        logEvent("Photo and question sent")
     }
 
     /// Send a text message to Gemini.
@@ -218,9 +232,13 @@ public final class GeminiRealtimeClient {
 
     /// Reply to a tool call so Gemini can incorporate the result into its turn.
     /// `result` is an arbitrary JSON object (e.g. `["status": "checked", "next": "eggs"]`).
-    public func sendToolResponse(id: String, name: String, result: [String: Any]) async throws {
+    /// A `photo` (JPEG) travels inside the result, the only place the model sees it in time to answer.
+    public func sendToolResponse(id: String, name: String, result: [String: Any], photo: Data? = nil) async throws {
         guard isConnected && isSetupComplete else { return }
         var functionResponse: [String: Any] = ["name": name, "response": result]
+        if let photo {
+            functionResponse["parts"] = [["inlineData": ["mimeType": "image/jpeg", "data": photo.base64EncodedString()]]]
+        }
         if !id.isEmpty { functionResponse["id"] = id }
         let payload: [String: Any] = [
             "toolResponse": ["functionResponses": [functionResponse]]

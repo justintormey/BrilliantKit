@@ -2,6 +2,15 @@
 
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [0.7.3] - 2026-12-04
+
+First version to hold conversations with the real Gemini service, through a virtual Halo.
+
+- Fix: when Gemini asked to look, it never saw the photo and made up an answer. The photo now travels inside the tool's result (`sendToolResponse(photo:)`).
+- Fix: a photo taken with a double press got no answer. It is now sent together with its question (`ask(about:_:)`).
+- Changed: the default model is `gemini-4-live`. `gemini-2.5-flash-native-audio` ignores the photo however it is sent.
+- Fix: the assistant said goodbye twice, which kept the microphone on for longer.
+
 ## [0.7.2] - 2026-12-04
 
 First public version, under the MIT license with third-party notices.

@@ -165,6 +165,8 @@ final class VirtualHaloTests: XCTestCase {
         _ = try await halo(["button": "double"])
         try await until("photo and text") { (try await self.gemini(["log": true])["texts"] as? [Any])?.count == 1 }
         XCTAssertEqual(photos.count, 1)
+        let sent = try await gemini(["log": true])["photos"] as? [Int]
+        XCTAssertEqual(sent, photos.map(\.count), "the photo goes with the question")
     }
 
     func testTextOnlyStillShowsTheWholeAnswer() async throws {
@@ -176,6 +178,16 @@ final class VirtualHaloTests: XCTestCase {
         try await until("text") { heard == "Yes. It opens at nine." }
         XCTAssertFalse(session.isSpeaking)
         try await until("the answer on the lens") { (try await self.halo(["lens": true])["rows"] as? [Int])?.count == 3 }
+    }
+
+    func testOneGoodbyeIsEnough() async throws {
+        await connect()
+        try await startTalking(voice: false)
+        _ = try await gemini(["send": ["serverContent": ["outputTranscription": ["text": "Bye, have a good one."]]]])
+        _ = try await gemini(["tool": "end_conversation"])
+        try await until("the conversation ended", seconds: 6) { self.ended == [.assistant] }
+        let results = try await gemini(["log": true])["tool_results"] as? [Any]
+        XCTAssertEqual(results?.count, 0, "an answer makes it say goodbye twice")
     }
 
     func testQuietEndsTheConversation() async throws {

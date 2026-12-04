@@ -6,7 +6,7 @@ Unofficial. Not affiliated with or endorsed by Brilliant Labs or Google; product
 
 ## Status
 
-Version 0.7.2. It passes its tests in Brilliant's Halo emulator and against a stand-in for Gemini. **It has not yet run on a real Halo or held a conversation with the real Gemini service.** The API may change before 1.0.
+Version 0.7.3. It passes its tests in Brilliant's Halo emulator, and has held conversations with the real Gemini service, photos included, through that virtual Halo. **It has not yet run on a real Halo.** The API may change before 1.0.
 
 - Not working yet: sound through Halo's own speakers (replies play through the iPhone), and drawing bitmaps on Halo.
 - Frame: the code is here but untested since 0.7.0, and your app must supply six Lua files that are not included: `data.min`, `battery.min`, `camera.min`, `code.min`, `plain_text.min` and `frame_app.min`. They are CitizenOneX's work: `frame_app.min` is in [frame_realtime_gemini_voicevision](https://github.com/brilliantlabsAR/frame_realtime_gemini_voicevision), the rest in the Flutter package [frame_msg](https://pub.dev/packages/frame_msg).
@@ -16,7 +16,7 @@ Version 0.7.2. It passes its tests in Brilliant's Halo emulator and against a st
 iOS 17 or newer, Xcode 16 or newer.
 
 ```swift
-.package(url: "https://github.com/justintormey/BrilliantKit", from: "0.7.2")
+.package(url: "https://github.com/justintormey/BrilliantKit", from: "0.7.3")
 ```
 
 Your app's Info.plist needs `NSBluetoothAlwaysUsageDescription` and `NSMicrophoneUsageDescription`; iOS stops the app without them. To keep working with the phone locked, add the background modes `audio` and `bluetooth-central`.
@@ -58,7 +58,7 @@ struct TalkView: View {
 | `GlassesStatusSection`, `GlassesStatusPill` | Ready-made SwiftUI for connecting and status. |
 | `AudioUpsampler` | Converts PCM between 8, 16 and 24 kHz. |
 
-The default Gemini model is a preview that Google plans to shut down on March 31, 2027. Set `VoiceSessionConfig.model` to use another.
+The default model is `gemini-4-live`. `VoiceSessionConfig.model` sets another, but avoid `gemini-2.5-flash-native-audio`: asked to look at something, it ignores the photo and makes up an answer.
 
 ## Privacy and keys
 

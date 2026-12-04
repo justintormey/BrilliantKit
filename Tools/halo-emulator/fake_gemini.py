@@ -28,7 +28,7 @@ class Server:
         self.reset()
 
     def reset(self):
-        self.seen = {"setups": [], "audio_bytes": 0, "photos": [], "texts": [], "tool_results": [], "unknown": []}
+        self.seen = {"setups": [], "audio_bytes": 0, "photos": [], "stream_photos": [], "texts": [], "tool_results": [], "unknown": []}
 
     async def app(self, socket):
         if self.refuse:
@@ -48,15 +48,27 @@ class Server:
                     self.seen["audio_bytes"] += len(base64.b64decode(part["audio"]["data"]))
                 elif "video" in part:
                     assert part["video"]["mimeType"] == "image/jpeg"
-                    self.seen["photos"].append(len(base64.b64decode(part["video"]["data"])))
+                    self.seen["stream_photos"].append(len(base64.b64decode(part["video"]["data"])))
                 elif "text" in part:
                     self.seen["texts"].append(part["text"])
                 else:
                     self.seen["unknown"].append(part)
             elif "toolResponse" in message:
-                self.seen["tool_results"] += message["toolResponse"]["functionResponses"]
+                for result in message["toolResponse"]["functionResponses"]:
+                    self.photos(result.pop("parts", []))
+                    self.seen["tool_results"].append(result)
+            elif "clientContent" in message:
+                for turn in message["clientContent"]["turns"]:
+                    self.photos(turn["parts"])
+                    self.seen["texts"] += [part["text"] for part in turn["parts"] if "text" in part]
             else:
                 self.seen["unknown"].append(list(message))
+
+    def photos(self, parts):
+        for part in parts:
+            if "inlineData" in part:
+                assert part["inlineData"]["mimeType"] == "image/jpeg"
+                self.seen["photos"].append(len(base64.b64decode(part["inlineData"]["data"])))
 
     async def send(self, message):
         # The real API sends binary frames.
