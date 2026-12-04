@@ -11,19 +11,17 @@ final class SessionAudio {
     private(set) var isPlaying = false
     private(set) var isRunning = false
 
-    private let engine = AVAudioEngine()
-    private let player = AVAudioPlayerNode()
+    /// The iPhone removes its own sound from the microphone, so it can listen while it speaks.
+    private(set) var cancelsEcho = false
+
+    private var engine = AVAudioEngine()
+    private var player = AVAudioPlayerNode()
     private let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 24000, channels: 1, interleaved: false)!
     private var usesMicrophone = false
     private var hasTap = false
     private var queued = 0
     private var generation = 0
     private var observers: [NSObjectProtocol] = []
-
-    init() {
-        engine.attach(player)
-        engine.connect(player, to: engine.mainMixerNode, format: format)
-    }
 
     /// With glasses the iPhone's microphone stays off. iOS also lets an app
     /// start playing from the background, but not start recording.
@@ -39,6 +37,21 @@ final class SessionAudio {
             try session.setCategory(.playback, mode: .spokenAudio, options: [.mixWithOthers])
         }
         try session.setActive(true)
+        // New each time, because an engine that has used echo cancelling keeps its microphone.
+        engine = AVAudioEngine()
+        player = AVAudioPlayerNode()
+        cancelsEcho = false
+        if microphone {
+            do {
+                try engine.inputNode.setVoiceProcessingEnabled(true)
+                engine.inputNode.voiceProcessingOtherAudioDuckingConfiguration = .init(enableAdvancedDucking: false, duckingLevel: .min)
+                cancelsEcho = true
+            } catch {
+                onLog?("No echo cancelling: \(error.localizedDescription)")
+            }
+        }
+        engine.attach(player)
+        engine.connect(player, to: engine.mainMixerNode, format: format)
         observe()
         try run()
     }

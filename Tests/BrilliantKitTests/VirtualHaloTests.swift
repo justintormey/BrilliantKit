@@ -180,6 +180,30 @@ final class VirtualHaloTests: XCTestCase {
         try await until("the answer on the lens") { (try await self.halo(["lens": true])["rows"] as? [Int])?.count == 3 }
     }
 
+    func testHushSilencesTheRestOfTheReply() async throws {
+        await connect()
+        try await startTalking()
+        var text = ""
+        session.onOutputTranscript = { text += $0 }
+        func more(_ words: String) -> [String: Any] {
+            let sound = Data(repeating: 0, count: 48000).base64EncodedString()
+            return ["send": ["serverContent": [
+                "outputTranscription": ["text": words],
+                "modelTurn": ["parts": [["inlineData": ["mimeType": "audio/pcm;rate=24000", "data": sound]]]]
+            ]]]
+        }
+        _ = try await gemini(more("Once upon a time "))
+        try await until("speaking") { self.session.isSpeaking }
+        session.stopSpeaking()
+        _ = try await gemini(more("there was a lighthouse."))   // Gemini has not finished.
+        try await Task.sleep(for: .milliseconds(500))
+        XCTAssertFalse(session.isSpeaking, "it started again after Hush")
+        XCTAssertEqual(text, "Once upon a time ")
+        _ = try await gemini(["send": ["serverContent": ["turnComplete": true]]])
+        _ = try await gemini(more("Paris."))
+        try await until("the next reply is heard") { self.session.isSpeaking && text.hasSuffix("Paris.") }
+    }
+
     func testOneGoodbyeIsEnough() async throws {
         await connect()
         try await startTalking(voice: false)

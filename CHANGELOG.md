@@ -2,6 +2,11 @@
 
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [0.7.4] - 2026-12-04
+
+- Fix: talking over a reply on the iPhone alone did nothing, because the microphone was ignored while the speaker played. The iPhone's echo cancelling now lets it listen while it speaks.
+- Fix: after `stopSpeaking()` the reply started again, because Gemini was still sending it. The rest of that reply is now dropped.
+
 ## [0.7.3] - 2026-12-04
 
 First version to hold conversations with the real Gemini service, through a virtual Halo.

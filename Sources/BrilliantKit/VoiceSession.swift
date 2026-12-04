@@ -98,6 +98,9 @@ public final class VoiceSession {
     private var photoTask: Task<Data, Error>?
 
     private var lastActivity = Date()
+    /// Gemini keeps sending a reply after Hush. The rest of it is dropped.
+    private var isHushed = false
+    private var replyIsArriving = false
     private var endAfterReply = false
     private var endRequestedAt = Date()
     /// The latest words of the reply to what the user last said. Nil until there are some.
@@ -114,11 +117,19 @@ public final class VoiceSession {
         gemini.onAudioReady = { [weak self] in self?.playReply() }
         gemini.onInputTranscript = { [weak self] in self?.heardUser($0) }
         gemini.onOutputTranscript = { [weak self] in self?.gotReply($0) }
-        gemini.onTurnComplete = { [weak self] in self?.pager.finish() }
-        gemini.onInterrupted = { [weak self] in self?.stopSpeaking() }
+        gemini.onTurnComplete = { [weak self] in
+            self?.replyIsArriving = false
+            self?.isHushed = false
+            self?.pager.finish()
+        }
+        gemini.onInterrupted = { [weak self] in
+            self?.replyIsArriving = false
+            self?.stopSpeaking()
+        }
         gemini.onToolCall = { [weak self] in self?.handle($0) }
         gemini.onConnectionLost = { [weak self] in
             self?.isConnected = false
+            self?.replyIsArriving = false
             self?.stopSpeaking()
             self?.warn("Connection lost. Trying again.")
         }
@@ -146,6 +157,8 @@ public final class VoiceSession {
         notice = nil
         lastActivity = Date()
         endAfterReply = false
+        isHushed = false
+        replyIsArriving = false
         repliedAt = nil
         glassesLostAt = nil
         isMuted = false
@@ -299,8 +312,8 @@ public final class VoiceSession {
 
     private func heard(_ pcm: Data) {
         guard isActive, isListening else { return }
-        // The glasses (and iPhone) would hear the reply from a loud speaker and answer it.
-        if isSpeaking, audio.isLoud { return }
+        // The glasses would hear the reply from the iPhone's speaker and answer it.
+        if isSpeaking, audio.isLoud, !audio.cancelsEcho { return }
         guard isConnected else {
             unsentAudio.append(pcm)
             if unsentAudio.count > unsentLimit {
@@ -345,15 +358,18 @@ public final class VoiceSession {
     // MARK: - Replying
 
     private func gotReply(_ text: String) {
+        replyIsArriving = true
         lastActivity = Date()
+        guard !isHushed else { return }
         repliedAt = lastActivity
         if usesGlasses { pager.add(text) }
         onOutputTranscript?(text)
     }
 
     private func playReply() {
+        replyIsArriving = true
         while let chunk = gemini.getResponseAudioChunk() {
-            guard config?.speaksReplies == true, audio.isRunning else { continue }
+            guard !isHushed, config?.speaksReplies == true, audio.isRunning else { continue }
             audio.play(chunk)
             isSpeaking = audio.isPlaying
         }
@@ -362,6 +378,7 @@ public final class VoiceSession {
 
     /// Cuts the current reply short.
     public func stopSpeaking() {
+        isHushed = replyIsArriving
         gemini.stopResponseAudio()
         audio.stopPlaying()
         isSpeaking = false
