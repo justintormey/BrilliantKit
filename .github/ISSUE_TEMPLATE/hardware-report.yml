@@ -1,0 +1,77 @@
+name: Hardware report
+description: What happened when you ran BrilliantKit (or Athena) on real Halo or Frame glasses, working or not.
+title: "[Hardware] "
+labels: ["hardware"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you. BrilliantKit has been tested only in Brilliant's emulator, so every report from real glasses helps, including "it all worked".
+        The event log is the stream of messages from `BrilliantManager.onEvent`; please include it.
+  - type: dropdown
+    id: glasses
+    attributes:
+      label: Glasses
+      options: [Halo, Frame]
+    validations:
+      required: true
+  - type: input
+    id: firmware
+    attributes:
+      label: Glasses firmware version
+      description: "`BrilliantManager.firmwareVersion`, or the version Brilliant's Noa app shows."
+      placeholder: "0.8.35"
+    validations:
+      required: true
+  - type: input
+    id: capabilities
+    attributes:
+      label: Capabilities the glasses reported
+      description: "`BrilliantManager.capabilities.rawValue` (a number), or the list: speaker, echoCancelling, soundWake, standby, displayPan, chargingReport."
+  - type: input
+    id: kit
+    attributes:
+      label: BrilliantKit version, or Athena version
+      placeholder: "BrilliantKit 0.8.1"
+    validations:
+      required: true
+  - type: input
+    id: phone
+    attributes:
+      label: iPhone model and iOS version
+      placeholder: "iPhone 16, iOS 26.2"
+    validations:
+      required: true
+  - type: checkboxes
+    id: tried
+    attributes:
+      label: What you tried
+      options:
+        - label: Connecting and pairing
+        - label: Text on the lens
+        - label: Microphone (PCM)
+        - label: Microphone (LC3)
+        - label: Photo
+        - label: A Gemini conversation
+        - label: Replies on the glasses' speaker
+        - label: Talking over a reply (echo cancelling)
+        - label: Standby and waking (button, tap or voice)
+        - label: Battery and charging
+  - type: dropdown
+    id: route
+    attributes:
+      label: Where did spoken replies play?
+      options: [On the glasses' speaker, On the iPhone, On headphones, No conversation tried]
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What worked, what did not, and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Event log
+      description: Paste the `onEvent` messages. Remove anything private first; never paste an API key.
+      render: text

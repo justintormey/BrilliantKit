@@ -7,11 +7,16 @@ import SwiftUI
 /// it reads the manager's MainActor state; only used from SwiftUI view bodies.
 @MainActor
 public struct GlassesStatus {
+    /// The manager this describes.
     public let manager: BrilliantManager
+    /// Describes `manager`.
     public init(_ manager: BrilliantManager) { self.manager = manager }
 
+    /// The glasses program is running (`.ready`).
     public var isReady: Bool { manager.connectionState == .ready }
 
+    /// Something is under way (looking, connecting, starting or reconnecting):
+    /// show a spinner.
     public var isBusy: Bool {
         switch manager.connectionState {
         case .scanning, .connecting, .luaLoading, .reconnecting: return true
@@ -19,6 +24,7 @@ public struct GlassesStatus {
         }
     }
 
+    /// The chosen pair's name, or "Halo", "Frame" or "Glasses".
     public var deviceName: String {
         if let chosen = manager.chosen { return chosen.name }
         switch manager.deviceType {
@@ -28,6 +34,7 @@ public struct GlassesStatus {
         }
     }
 
+    /// The connection state in a few words, for a label.
     public var stateText: String {
         switch manager.connectionState {
         case .disconnected: return "Not connected"
@@ -42,6 +49,7 @@ public struct GlassesStatus {
         }
     }
 
+    /// The SF Symbol name for a battery percentage, in steps of 25.
     public func batteryIcon(_ level: Int) -> String {
         switch level {
         case ..<13: return "battery.0percent"
@@ -58,14 +66,24 @@ public struct GlassesStatus {
 /// A self-contained Settings section for connecting to and verifying Frame /
 /// Halo glasses. Bind it to the app's shared `BrilliantManager` so connecting
 /// here also powers the home pill and any voice session.
+///
+/// Use it inside a `Form` or `List`. It shows the state, battery, firmware
+/// advice and problems, and buttons to connect, choose a pair, disconnect,
+/// test the display and remove another app's startup program.
+///
+/// When it appears it sets `glasses.onEvent` to show the latest log line,
+/// replacing any handler your app set. It does not put the old one back when
+/// it goes away, so set yours again afterwards if you need it.
 public struct GlassesStatusSection: View {
     @Bindable private var glasses: BrilliantManager
     @State private var lastEvent = ""
 
+    /// Shows and controls `glasses`, the app's shared manager.
     public init(glasses: BrilliantManager) {
         self.glasses = glasses
     }
 
+    /// The section's content.
     public var body: some View {
         let status = GlassesStatus(glasses)
         Section {
@@ -186,15 +204,19 @@ public struct GlassesStatusSection: View {
 /// Compact, tappable status pill for a toolbar / home screen. Shows the shared
 /// connection at a glance; tapping triggers `onTap` (e.g. open Settings, or
 /// connect directly).
+///
+/// It only reads the manager; it sets no callbacks.
 public struct GlassesStatusPill: View {
     private var glasses: BrilliantManager
     private var onTap: () -> Void
 
+    /// Shows `glasses` and calls `onTap` when tapped.
     public init(glasses: BrilliantManager, onTap: @escaping () -> Void) {
         self.glasses = glasses
         self.onTap = onTap
     }
 
+    /// The pill's content.
     public var body: some View {
         let status = GlassesStatus(glasses)
         Button(action: onTap) {

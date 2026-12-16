@@ -1,7 +1,7 @@
 -- The program BrilliantKit runs on Halo. The phone decides everything; this
 -- draws rows, streams the microphone, takes one photo when asked and reports
 -- the button, and sleeps in standby when idle. Written against halo-firmware
--- 0.8.33. Frame uses its own program.
+-- 0.8.35. Frame uses its own program.
 --
 -- Phone to glasses: [type][size hi][size lo][payload], usually in one Bluetooth
 -- write. A longer message goes on in [0x7F][type][more payload] writes.

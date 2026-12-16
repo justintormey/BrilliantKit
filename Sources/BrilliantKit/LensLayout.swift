@@ -1,14 +1,21 @@
 import Foundation
 
+/// The colours Halo's lens text can be drawn in.
 public enum LensColor: UInt8, Sendable {
     case white = 0, blue, amber, red, grey
 }
 
 /// One line of text on the lens. Coordinates are in pixels from the top left.
+/// Make rows with `LensLayout.message(_:color:)` and pass them to
+/// `BrilliantManager.show(_:)`.
 public struct LensRow: Equatable, Sendable {
+    /// Pixels from the left edge, 0 to 255.
     public var x: Int
+    /// Pixels from the top edge, 0 to 255.
     public var y: Int
+    /// The text colour.
     public var color: LensColor
+    /// Plain ASCII; see `LensLayout.plain(_:)`. One character is 16 pixels wide.
     public var text: String
 }
 

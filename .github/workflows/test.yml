@@ -1,0 +1,32 @@
+name: Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  glasses-program:
+    name: Glasses program (emulator)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r Tools/halo-emulator/requirements.txt
+      - run: python -m pytest -q -p no:cacheprovider
+        working-directory: Tools/halo-emulator
+
+  swift:
+    name: Swift build and unit tests
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - run: xcodebuild -version
+      - name: Build
+        run: xcodebuild build -scheme BrilliantKit -destination 'generic/platform=iOS Simulator' -quiet
+      - name: Unit tests (the virtual-Halo tests run locally with Tools/halo-emulator/run.sh)
+        run: |
+          SIM=$(xcrun simctl list devices available | grep -E '^ +iPhone' | tail -1 | grep -oE '[0-9A-F-]{36}')
+          xcodebuild test -scheme BrilliantKit -destination "id=$SIM" -quiet

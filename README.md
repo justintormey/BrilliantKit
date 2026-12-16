@@ -1,6 +1,10 @@
 # BrilliantKit
 
-A Swift package for building iPhone apps for Brilliant Labs **Halo** glasses: connect, show text, hear the microphone, take photos, and hold a spoken conversation with Google's Gemini Live. No third-party dependencies.
+[![Test](https://github.com/justintormey/BrilliantKit/actions/workflows/test.yml/badge.svg)](https://github.com/justintormey/BrilliantKit/actions/workflows/test.yml)
+
+A native Swift package for building iPhone apps for Brilliant Labs **Halo** glasses: connect, show text, hear the microphone, take photos, and play sound on the glasses. An optional layer on top holds a spoken conversation with Google's Gemini Live. No third-party dependencies.
+
+Brilliant's own [brilliant_sdk](https://github.com/brilliantlabsAR/brilliant_sdk) covers Python, Flutter and the web; BrilliantKit is a Swift counterpart for iPhone apps. It is not a port and does not speak brilliant_sdk's messages: it runs its own program on the glasses (`halo_app.lua`, uploaded when you connect), and borrows brilliant_sdk's microphone and LC3 code.
 
 Unofficial. Not affiliated with or endorsed by Brilliant Labs or Google; product names belong to their owners.
 
@@ -11,62 +15,145 @@ Version 0.8.1. It passes its tests in Brilliant's Halo emulator, and has held co
 - Replies play from Halo's own speaker when the glasses can cancel their echo, so you can talk over a reply. Otherwise they play on the iPhone, and with its loudspeaker you cannot talk over a reply, because the glasses would hear it too. Headphones avoid this.
 - The glasses can sleep when idle and wake on the button or a voice (`standbyPolicy`, `enterStandby`, `onWake`), and report battery and charging.
 - Not working yet: drawing bitmaps on Halo.
-- Frame: the code is here but untested since 0.7.0, and your app must supply six Lua files that are not included: `data.min`, `battery.min`, `camera.min`, `code.min`, `plain_text.min` and `frame_app.min`. They are CitizenOneX's work: `frame_app.min` is in [frame_realtime_gemini_voicevision](https://github.com/brilliantlabsAR/frame_realtime_gemini_voicevision), the rest in the Flutter package [frame_msg](https://pub.dev/packages/frame_msg).
+- Frame: the code is here but untested since 0.7.0, and your app must supply six Lua files that are not included: `data.min`, `battery.min`, `camera.min`, `code.min`, `plain_text.min` and `frame_app.min`, as `<name>.lua` files in the app bundle (its root, `Lua/` or `Resources/Lua/`). They are CitizenOneX's work: `frame_app.min` is in [frame_realtime_gemini_voicevision](https://github.com/brilliantlabsAR/frame_realtime_gemini_voicevision), the rest in the Flutter package [frame_msg](https://pub.dev/packages/frame_msg).
+
+| | Status |
+|---|---|
+| Halo, firmware 0.8.35 | Tested in the emulator only |
+| Halo, older firmware | Works, with a prompt to update |
+| Frame | Code present, untested since 0.7.0 |
+| iOS Simulator | Emulator only: the Simulator has no Bluetooth, so real glasses need a real iPhone |
+
+### Help wanted on real hardware
+
+If you have Halo glasses and an iPhone, a test run helps more than anything else. Untested on real glasses so far:
+
+- replies on Halo's speaker, and echo cancelling (talking over a reply)
+- standby, and waking by button, tap or voice
+- the LC3 microphone (`haloMicrophoneCodec = .lc3`)
+- photos, battery and charging reports
+
+Run [Athena](https://github.com/justintormey/athena) or your own app and [open a hardware report](https://github.com/justintormey/BrilliantKit/issues/new?template=hardware-report.yml). Frame support is frozen: bug reports are welcome, but it is not being worked on.
 
 ## Use it
 
-iOS 17 or newer, Xcode 16 or newer.
+iOS 17 or newer, Xcode 26 or newer (Swift 6.2).
 
 ```swift
 .package(url: "https://github.com/justintormey/BrilliantKit", from: "0.8.1")
 ```
 
-Your app's Info.plist needs `NSBluetoothAlwaysUsageDescription` and `NSMicrophoneUsageDescription`; iOS stops the app without them. To keep working with the phone locked, add the background modes `audio` and `bluetooth-central`.
+Your app's Info.plist needs `NSBluetoothAlwaysUsageDescription`, and `NSMicrophoneUsageDescription` if you use `VoiceSession`, which falls back to the iPhone's microphone when the glasses are not ready; iOS stops the app without them. To keep working with the phone locked, add the background modes `audio` and `bluetooth-central`, and pass a `restoreIdentifier` to `BrilliantManager`.
+
+Pair the glasses from your app (or `GlassesStatusSection`), not from iOS Settings. Close Brilliant's Noa app first: glasses talk to one app at a time. Connecting restarts the glasses' Lua and uploads BrilliantKit's program, replacing whatever program was running.
+
+### Glasses only
+
+`BrilliantManager` works on its own, with no Gemini and no API key. Every call runs on the main actor.
+
+```swift
+let glasses = BrilliantManager()
+await glasses.connectAndPrepare()      // Finds, connects and starts the glasses program.
+guard glasses.connectionState == .ready else {
+    // Several pairs nearby (state .choosing): show `glasses.nearby` and call `glasses.choose(_:)`.
+    print(glasses.problem ?? "Not ready: \(glasses.connectionState)")
+    return
+}
+try await glasses.displayText("Hello")
+let jpeg = try await glasses.takePhoto()          // 640 x 480 JPEG on Halo.
+
+glasses.onAudioData = { pcm in                     // 16-bit little-endian mono PCM,
+    // at glasses.microphoneRate samples a second.
+}
+try await glasses.setMicrophoneEnabled(true)
+glasses.onButtonSingle = { print("pressed") }
+```
+
+Methods throw `BrilliantError` (with a readable `localizedDescription`), most often `.notReady` before the glasses are ready. `glasses.problem` holds the latest connection problem in words a user can act on.
+
+### With Gemini Live
+
+`VoiceSession` builds one spoken conversation on top: microphone, the reply on the lens and the speaker, photos when the model asks for one. Each user needs a Gemini API key from [Google AI Studio](https://aistudio.google.com/apikey).
 
 ```swift
 import BrilliantKit
 import SwiftUI
 
 struct TalkView: View {
-    let apiKey: String
+    let apiKey: String                      // The user's own key, kept in the Keychain.
     @State private var glasses = BrilliantManager()
     @State private var session = VoiceSession()
+    @State private var message: String?
 
     var body: some View {
         Form {
             GlassesStatusSection(glasses: glasses)   // Find, choose and connect a pair.
-            Button("Say hello") { Task { try? await glasses.displayText("Hello") } }
+            Button("Say hello") { run { try await glasses.displayText("Hello") } }
+                .disabled(glasses.connectionState != .ready)
             Button(session.isActive ? "End" : "Talk") {
-                Task {
-                    if session.isActive { return await session.end() }
-                    try? await session.start(config: VoiceSessionConfig(
+                if session.isActive { Task { await session.end() }; return }
+                run {
+                    try await session.start(config: VoiceSessionConfig(
                         apiKey: apiKey, systemInstruction: "Answer in one or two sentences.", glasses: glasses
                     ))
                 }
             }
+            if let message { Text(message).foregroundStyle(.red) }
+        }
+    }
+
+    private func run(_ work: @escaping @MainActor () async throws -> Void) {
+        Task {
+            message = nil
+            do { try await work() } catch { message = error.localizedDescription }
         }
     }
 }
 ```
 
-[Athena](https://github.com/justintormey/athena) is a complete app built on it.
+Without glasses (`glasses: nil`, or glasses that are not ready) the conversation uses the iPhone's microphone and speaker. [Athena](https://github.com/justintormey/athena) is a complete app built on it, including key entry and Keychain storage.
+
+**Callbacks that the kit takes over.** Each callback has a single owner, so setting it replaces the previous one:
+
+- `GlassesStatusSection` sets `glasses.onEvent` when it appears.
+- `VoiceSession.start` sets `glasses.onAudioData` and `glasses.onMicrophoneLost` while a conversation uses the glasses, and `end` clears them. Set your own again after a conversation ends.
+- `VoiceSession` drives `session.gemini`'s callbacks (all but `onTextReceived`); use the session's own (`onInputTranscript`, `onToolCall` and so on) instead. It also holds the glasses awake during a conversation, and sets `haloMicrophoneRate`, `haloMicrophoneCodec` and `haloMicrophoneEchoCancelling`, which keep the conversation's values afterwards: set them again (or read `microphoneRate`) before using the microphone yourself.
 
 | Type | Purpose |
 |---|---|
 | `BrilliantManager` | Finds, connects to and drives the glasses. The user picks a pair once; only that one is used afterwards. |
 | `VoiceSession` | One spoken conversation through the glasses or the iPhone: microphone, reply on the lens, photos when the model asks. |
-| `GeminiRealtimeClient` | Client for the Gemini Live API, with tools and reconnects. |
-| `LensLayout`, `LensPager` | Fit text to Halo's round screen and reveal it at reading speed. |
+| `GeminiRealtimeClient` | Client for the Gemini Live API, with tools and reconnects. Used by `VoiceSession`. |
+| `EmulatorTransport` | Debug builds only: connects to a virtual Halo instead of Bluetooth. |
+| `LensLayout`, `LensRow` | Fit text to Halo's round screen; `glasses.show(_:)` draws the rows. |
 | `GlassesStatusSection`, `GlassesStatusPill` | Ready-made SwiftUI for connecting and status. |
 | `HaloSpeaker` | Plays replies through Halo's own speaker, paced in real time. `VoiceSession` uses it for you. |
 | `HaloStandbyPolicy`, `HaloPan` | When the glasses sleep and how they wake; where the text sits on the lens. |
-| `AudioUpsampler` | Converts PCM between 8, 16 and 24 kHz. |
+| `AudioUpsampler` | Converts 16-bit PCM 8 to 16 kHz, 16 to 24 kHz and 24 to 16 kHz. |
 
 The default model is `gemini-4-live`. `VoiceSessionConfig.model` sets another, but avoid `gemini-2.5-flash-native-audio`: asked to look at something, it ignores the photo and makes up an answer.
 
 ### Google Search
 
 Set `searchesWeb: true` in `VoiceSessionConfig` and Gemini looks things up when an answer needs current facts. Google's terms then require your app to show the HTML from `session.onSearchSuggestions`, unchanged, with the answer. Google [charges for searches](https://ai.google.dev/gemini-api/docs/pricing) past a free monthly allowance.
+
+### Your own tools
+
+Declare functions in `VoiceSessionConfig.functionDeclarations`, in Gemini's [function declaration](https://ai.google.dev/gemini-api/docs/function-calling) format, and answer them from `onToolCall`:
+
+```swift
+var config = VoiceSessionConfig(apiKey: apiKey, systemInstruction: "…", glasses: glasses)
+config.functionDeclarations = [[
+    "name": "battery_level",
+    "description": "The glasses' battery level, in percent.",
+]]
+session.onToolCall = { [weak session] calls in
+    for call in calls where call.name == "battery_level" {
+        Task { try? await session?.gemini.sendToolResponse(
+            id: call.id, name: call.name, result: ["percent": glasses.batteryLevel ?? -1]) }
+    }
+}
+```
 
 ## Firmware
 
@@ -80,15 +167,57 @@ During a conversation, `VoiceSession` sends microphone sound, photos and your in
 
 Never build a key into an app. Let each user enter their own and keep it in the Keychain. Google's short-lived tokens are not supported yet.
 
-## Test without glasses
+## Try it without glasses
 
+Brilliant's [halo-emulator](https://pypi.org/project/halo-emulator/) runs the real glasses firmware's Lua on your Mac. `Tools/halo-emulator/bridge.py` puts a virtual Halo on a local port, and `fake_gemini.py` stands in for Gemini, so you can run your own app in the iOS Simulator with no glasses and no key. Python 3.10 or newer:
+
+```bash
+cd Tools/halo-emulator
+python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+.venv/bin/python bridge.py 18765        # a virtual Halo on port 18765
+.venv/bin/python fake_gemini.py 18770   # optional, in a second terminal: a stand-in Gemini
 ```
+
+Then point your app at them, in a Debug build (`EmulatorTransport` exists only in Debug):
+
+```swift
+#if DEBUG
+let glasses = BrilliantManager(transport: EmulatorTransport(ports: [18765]))
+glasses.choose(EmulatorTransport.glasses(port: 18765))
+session.gemini.endpoint = URL(string: "ws://127.0.0.1:18770")!   // only with fake_gemini.py
+#endif
+```
+
+Use any non-empty API key with the stand-in. Each server takes controls as JSON lines on its port plus 1000:
+
+```bash
+echo '{"button": "single"}' | nc -w 1 127.0.0.1 19765   # press the virtual Halo's button
+echo '{"say": "Hello there"}' | nc -w 1 127.0.0.1 19770 # during a conversation: the stand-in replies
+```
+
+The stand-in Gemini says nothing until told to, and only while your app has a conversation open. The top of [bridge.py](Tools/halo-emulator/bridge.py) lists the glasses' controls (button, microphone sound, camera picture, battery, standby wake) and [fake_gemini.py](Tools/halo-emulator/fake_gemini.py) the stand-in's. Athena does the same with the `HALO_PORTS` and `GEMINI_ENDPOINT` environment variables.
+
+The emulator does not copy pairing, radio timing, memory limits or real sound, so passing here is not proof on glasses.
+
+### Run the package's tests
+
+```bash
 Tools/halo-emulator/run.sh
 ```
 
-It runs the glasses program in Brilliant's emulator, then the Swift code against a virtual Halo and a stand-in Gemini. It needs Python 3.10 or newer and an iPhone simulator. The emulator does not copy pairing, radio timing, memory limits or real sound, so passing is not proof on glasses. `swift build` does not work, because the package is for iOS only; use `xcodebuild -scheme BrilliantKit`.
+It tests the glasses program in the emulator (Python), then runs the Swift tests in an iPhone simulator against two virtual Halos and the stand-in Gemini. It takes about 6 minutes and needs ports 18765, 18766, 18770 and those plus 1000 free. The virtual-Halo tests are skipped unless `VIRTUAL_HALO` is set, which `run.sh` does. Pass a simulator id to choose one.
+
+`swift build` does not work, because the package is for iOS only. To build:
+
+```bash
+xcodebuild build -scheme BrilliantKit -destination 'generic/platform=iOS Simulator'
+```
 
 How it works and why: [docs/design.md](docs/design.md).
+
+## Contributing
+
+Bug reports, hardware results and pull requests are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 

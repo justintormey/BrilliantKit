@@ -2,9 +2,13 @@ import Foundation
 
 /// A Halo firmware version such as "0.8.35" or "0.8.34-emulator".
 public struct HaloFirmwareVersion: Comparable, Sendable, CustomStringConvertible {
+    /// The first number.
     public let major: Int
+    /// The second number.
     public let minor: Int
+    /// The third number.
     public let patch: Int
+    /// The text after the dash, such as "emulator". Nil when there is none.
     public let suffix: String?
 
     /// Nil unless the text is `major.minor.patch`, optionally followed by `-suffix`.
@@ -31,10 +35,12 @@ public struct HaloFirmwareVersion: Comparable, Sendable, CustomStringConvertible
         (lhs.major, lhs.minor, lhs.patch) < (rhs.major, rhs.minor, rhs.patch)
     }
 
+    /// Compares the numbers only; the suffix does not count.
     public static func == (lhs: Self, rhs: Self) -> Bool {
         (lhs.major, lhs.minor, lhs.patch) == (rhs.major, rhs.minor, rhs.patch)
     }
 
+    /// The version as text, such as "0.8.35-emulator".
     public var description: String {
         "\(major).\(minor).\(patch)" + (suffix.map { "-\($0)" } ?? "")
     }
@@ -43,6 +49,7 @@ public struct HaloFirmwareVersion: Comparable, Sendable, CustomStringConvertible
 /// Which Halo firmware this kit is tested with. Features are still detected
 /// from `HaloCapabilities`, so older firmware keeps working, with a warning.
 public enum HaloFirmware {
+    /// The firmware this kit is tested with. Older firmware gets `advice(for:)`.
     public static let recommended = HaloFirmwareVersion("0.8.35")!
 
     /// True for a firmware older than `recommended`. False when the text is

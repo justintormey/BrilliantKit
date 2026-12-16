@@ -6,6 +6,10 @@ import Foundation
 /// (BSD-3-Clause, see THIRD_PARTY_NOTICES.md). Frame's microphone outputs 8 kHz PCM16; Halo's mic
 /// is configurable (16 kHz observed in the SDK tests). Gemini's Multimodal Live
 /// API requires ≥16 kHz input and replies at 24 kHz.
+///
+/// Despite the name it converts both ways: up (8 to 16 kHz, 16 to 24 kHz) and
+/// down (24 to 16 kHz). All functions are static and take or return 16-bit
+/// little-endian mono PCM.
 public struct AudioUpsampler {
     /// Upsample 8 kHz PCM to 16 kHz using linear interpolation.
     /// Input/output: 16-bit signed little-endian PCM.

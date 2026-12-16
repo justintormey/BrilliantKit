@@ -6,6 +6,7 @@ public enum HaloWakeSource: UInt8, Sendable {
     case heartbeat = 0
     /// A voice or another loud sound (sound wake).
     case sound
+    /// A press of the button.
     case button
     /// Not sent by the kit's program: taps do not wake the glasses.
     case tap
@@ -17,6 +18,7 @@ public enum HaloWakeSource: UInt8, Sendable {
 
 /// Where Halo is between awake and standby, as far as the phone knows.
 public enum HaloPowerState: Sendable {
+    /// Running normally.
     case awake
     /// Asked to sleep; waiting for the glasses to say they have.
     case enteringStandby
@@ -29,6 +31,9 @@ public enum HaloPowerState: Sendable {
 /// When the glasses put themselves to sleep, and what wakes them. The glasses
 /// keep this policy themselves, so it holds while the phone is locked and the
 /// app suspended.
+///
+/// It is paused while `BrilliantManager.keepsAwake` is true, which a running
+/// `VoiceSession` sets. Only Halo firmware with `HaloCapabilities.standby` uses it.
 public struct HaloStandbyPolicy: Sendable, Equatable {
     /// Standby after this long with nothing going on (5 to 255 seconds).
     public var idleAfter: Duration
@@ -39,6 +44,9 @@ public struct HaloStandbyPolicy: Sendable, Equatable {
     /// app asks for it (`BrilliantManager.setMicrophoneEnabled(true)`).
     public var listenOnWake: Bool
 
+    /// Makes a policy. Set it on `BrilliantManager.standbyPolicy`. When it is
+    /// sent to the glasses, `idleAfter` is rounded down to whole seconds and
+    /// kept to 5...255; the stored value is not changed.
     public init(idleAfter: Duration = .seconds(30), soundWake: Bool = true, listenOnWake: Bool = true) {
         self.idleAfter = idleAfter
         self.soundWake = soundWake

@@ -3,15 +3,27 @@ import Foundation
 import Observation
 
 /// Connection states for a Brilliant Labs device (Frame or Halo).
+///
+/// Read it from `BrilliantManager.connectionState`. Most calls need `.ready`.
 public enum BrilliantConnectionState: String, Sendable {
+    /// No link, and the manager is not trying to make one.
     case disconnected
+    /// Looking for glasses nearby.
     case scanning
-    case choosing       // Several pairs are in range and none was chosen before
+    /// Several pairs are in range and none was chosen before. Call
+    /// `BrilliantManager.choose(_:)` with one from `nearby`.
+    case choosing
+    /// Linking to the chosen pair.
     case connecting
-    case connected      // Linked, but the glasses program is not running
-    case luaLoading     // Uploading and starting the glasses program
-    case ready          // The glasses program is running
-    case reconnecting   // The link dropped; waiting for the same pair
+    /// Linked, but the glasses program is not running.
+    case connected
+    /// Uploading and starting the glasses program.
+    case luaLoading
+    /// The glasses program is running. Display, microphone, camera and speaker calls work.
+    case ready
+    /// The link dropped; waiting for the same pair to come back.
+    case reconnecting
+    /// The link is closing.
     case disconnecting
 }
 
@@ -22,8 +34,11 @@ public enum BrilliantConnectionState: String, Sendable {
 /// Frame. This mirrors the official SDK's detection logic
 /// (`brilliant_ble.py`: `if self._audio_tx_characteristic is not None: HALO`).
 public enum BrilliantDeviceType: String, Sendable {
+    /// Not linked yet, or the link was lost.
     case unknown
+    /// Brilliant Labs Frame.
     case frame
+    /// Brilliant Labs Halo.
     case halo
 }
 
@@ -34,6 +49,9 @@ public enum BrilliantDeviceType: String, Sendable {
 /// `buttonEvent` (0x09) is a BrilliantKit convention, not an SDK firmware value:
 /// `halo_app.lua` sends `string.char(0x09, code)` from its button and tap
 /// handlers. The firmware adds the `0x01` prefix itself.
+///
+/// Low-level wire protocol. Apps do not need it: `BrilliantManager` sends and
+/// reads these for you. It may become internal before 1.0.
 public enum BrilliantMessageType: UInt8, Sendable {
     case rawDataPrefix = 0x01
     case breakSignal = 0x03
@@ -68,16 +86,24 @@ public enum BrilliantMessageType: UInt8, Sendable {
 }
 
 /// What the firmware on a Halo can do, from the glasses program's READY message.
+/// Read it from `BrilliantManager.capabilities`.
 public struct HaloCapabilities: OptionSet, Sendable {
+    /// The capability bits, as the glasses program sends them.
     public let rawValue: UInt8
+    /// Makes a set from the bits the glasses program sends.
     public init(rawValue: UInt8) { self.rawValue = rawValue }
 
+    /// The glasses have a speaker that can play a stream (`BrilliantManager.speaker`).
     public static let speaker = HaloCapabilities(rawValue: 1 << 0)
     /// The microphone can cancel the glasses' own speaker (`frame.microphone.aec`).
     public static let echoCancelling = HaloCapabilities(rawValue: 1 << 1)
+    /// A voice can wake the glasses from standby (`HaloStandbyPolicy.soundWake`).
     public static let soundWake = HaloCapabilities(rawValue: 1 << 2)
+    /// The glasses can go to standby (`BrilliantManager.enterStandby`, `standbyPolicy`).
     public static let standby = HaloCapabilities(rawValue: 1 << 3)
+    /// The picture can be moved in the wearer's view (`BrilliantManager.displayPan`).
     public static let displayPan = HaloCapabilities(rawValue: 1 << 4)
+    /// The glasses report whether they are charging (`BrilliantManager.isCharging`).
     public static let chargingReport = HaloCapabilities(rawValue: 1 << 5)
 }
 
@@ -91,20 +117,34 @@ public enum HaloMicrophoneCodec: UInt8, Sendable {
 }
 
 /// Button/tap sub-codes carried in a `buttonEvent` frame's payload byte.
+/// The manager turns these into `onButtonSingle`, `onButtonDouble`,
+/// `onButtonLong` and `onTap`.
 public enum BrilliantButtonEvent: UInt8, Sendable {
-    case singleClick = 0x01   // Halo only
-    case doubleClick = 0x02   // Halo only
-    case longClick = 0x03     // Halo only. Holding for 2 seconds turns it off.
-    case tap = 0x04           // Frame + Halo (IMU)
-    case doubleTap = 0x05     // Halo only
-    case tripleTap = 0x06     // Halo only
+    /// One press of the button. Halo only.
+    case singleClick = 0x01
+    /// Two quick presses. Halo only.
+    case doubleClick = 0x02
+    /// A long press. Halo only. Holding for 2 seconds turns the glasses off.
+    case longClick = 0x03
+    /// A tap on the frame, from the motion sensor. Frame and Halo.
+    case tap = 0x04
+    /// Two taps. Halo only. Not passed to any callback yet.
+    case doubleTap = 0x05
+    /// Three taps. Halo only. Not passed to any callback yet.
+    case tripleTap = 0x06
 }
 
 /// BLE UUIDs. Frame and Halo share the service + TX/RX characteristics; only
 /// Halo exposes the audio TX characteristic.
+///
+/// Low-level. Apps do not need these: `BrilliantManager` finds the glasses
+/// itself. It may become internal before 1.0.
 public struct BrilliantUUIDs: Sendable {
+    /// The Brilliant Labs Bluetooth service that Frame and Halo advertise.
     public static nonisolated(unsafe) let service = CBUUID(string: "7A230001-5475-A6A4-654C-8431F6AD49C4")
+    /// The characteristic the phone writes to (Lua commands and messages).
     public static nonisolated(unsafe) let txCharacteristic = CBUUID(string: "7A230002-5475-A6A4-654C-8431F6AD49C4")
+    /// The characteristic the glasses send on (printed text and messages).
     public static nonisolated(unsafe) let rxCharacteristic = CBUUID(string: "7A230003-5475-A6A4-654C-8431F6AD49C4")
     /// Halo-exclusive audio output characteristic (speaker).
     public static nonisolated(unsafe) let audioTxCharacteristic = CBUUID(string: "7A230005-5475-A6A4-654C-8431F6AD49C4")
@@ -115,17 +155,27 @@ public struct BrilliantUUIDs: Sendable {
 /// The user picks a pair once; after that only that pair is connected, and a
 /// dropped link is picked up again without being asked. Halo runs the kit's own
 /// `halo_app.lua`; Frame runs the scripts bundled in the app.
+///
+/// Make one and share it across the app (settings, status pill, `VoiceSession`).
+/// It is `@MainActor` and `@Observable`: read its properties from SwiftUI, and
+/// every callback runs on the main actor.
 @MainActor
 @Observable
 public final class BrilliantManager {
+    /// Where the link and the glasses program are. Most calls need `.ready`.
     public private(set) var connectionState: BrilliantConnectionState = .disconnected
+    /// Frame or Halo, once linked. `.unknown` while not linked.
     public private(set) var deviceType: BrilliantDeviceType = .unknown
+    /// Battery percentage, 1 to 100. Nil until the glasses report it.
     public private(set) var batteryLevel: Int?
     /// Nil until glasses that can tell have said.
     public private(set) var isCharging: Bool?
+    /// When the glasses last reported their battery.
     public private(set) var batteryUpdatedAt: Date?
     /// Level (nil when unknown) and charging, whenever the glasses report them.
     public var onBatteryChanged: ((Int?, Bool?) -> Void)?
+    /// Halo's firmware version, from the glasses program's READY message.
+    /// Nil until the glasses program reports it.
     public private(set) var firmwareVersion: String?
     /// What the glasses' firmware can do. Empty until the Halo program is running.
     public private(set) var capabilities: HaloCapabilities = []
@@ -150,6 +200,7 @@ public final class BrilliantManager {
     /// The pair this app connects to.
     public private(set) var chosen: DiscoveredGlasses?
 
+    /// The linked glasses are a Halo.
     public var isHalo: Bool { deviceType == .halo }
 
     /// Halo can send 8000 or 16000. Frame always sends 8000.
@@ -168,20 +219,41 @@ public final class BrilliantManager {
     }
 
     // Callbacks, all on the main actor.
+
+    /// Microphone sound as 16-bit little-endian mono PCM at `microphoneRate`,
+    /// after `setMicrophoneEnabled(true)`. LC3 is decoded first.
+    ///
+    /// `VoiceSession.start` replaces this while a conversation uses the glasses,
+    /// and `VoiceSession.end` sets it to nil. Set it again after a conversation
+    /// if your app needs it.
     public var onAudioData: ((Data) -> Void)?
+    /// Every whole photo as JPEG, whether `takePhoto` or `capturePhoto` asked for it.
     public var onPhotoData: ((Data) -> Void)?
+    /// One press of Halo's button.
     public var onButtonSingle: (() -> Void)?
+    /// Two quick presses of Halo's button.
     public var onButtonDouble: (() -> Void)?
+    /// A long press of Halo's button.
     public var onButtonLong: (() -> Void)?
+    /// A tap on the frame (Frame and Halo).
     public var onTap: (() -> Void)?
     /// The glasses stopped the microphone themselves, for example for a call.
+    /// The text says why.
+    ///
+    /// `VoiceSession.start` replaces this while a conversation uses the glasses
+    /// (it ends the conversation), and `VoiceSession.end` sets it to nil.
     public var onMicrophoneLost: ((String) -> Void)?
+    /// A line of the manager's log, in plain words, for a debug screen.
+    ///
+    /// `GlassesStatusSection` replaces this when it appears.
     public var onEvent: ((String) -> Void)?
 
     /// Halo's speaker, for replies played on the glasses.
     public let speaker: HaloSpeaker
 
     // MARK: Power (Halo)
+
+    /// Whether Halo is awake or in standby, as far as the phone knows.
     public private(set) var powerState: HaloPowerState = .awake
     /// When the glasses sleep by themselves. Nil (the default) is never.
     public var standbyPolicy: HaloStandbyPolicy? { didSet { if standbyPolicy != oldValue { sendPolicy() } } }
@@ -203,6 +275,8 @@ public final class BrilliantManager {
     /// Nil sends nothing, and the glasses keep the pan they have.
     public var displayPan: HaloPan? { didSet { if displayPan != oldValue { schedulePan() } } }
 
+    /// What to tell the user when the glasses refuse to pair with this phone.
+    /// `problem` is set to this when a first pairing fails.
     public static let pairingHelp = """
     The glasses refused this phone. Hold their button for 5 seconds until it chimes, then try again. \
     If that fails, open Settings > Bluetooth, tap the i beside the glasses and choose Forget This Device.
@@ -267,8 +341,13 @@ public final class BrilliantManager {
     var panDebounce: Duration = .milliseconds(600)
     private var panTask: Task<Void, Never>?
 
+    /// Makes a manager. It does not connect until `connectAndPrepare` is called.
+    ///
     /// - Parameter restoreIdentifier: pass one only if the app has the
     ///   bluetooth-central background mode. iOS then relaunches the app for the glasses.
+    /// - Parameter defaults: where the chosen pair is remembered.
+    /// - Parameter transport: the link to use. Nil uses Bluetooth. Pass an
+    ///   `EmulatorTransport` (Debug builds only) to drive a virtual Halo.
     public init(
         restoreIdentifier: String? = nil,
         defaults: UserDefaults = .standard,
@@ -371,6 +450,8 @@ public final class BrilliantManager {
         defaults.removeObject(forKey: Self.chosenNameKey)
     }
 
+    /// Closes the link and stops trying to reconnect. The chosen pair is kept,
+    /// so the next `connectAndPrepare` goes straight to it.
     public func disconnect() {
         guard connectionState != .disconnected else { return }
         stopLink()
@@ -499,6 +580,11 @@ public final class BrilliantManager {
     }
 
     /// Uploads and starts the glasses program. Connecting does this already.
+    ///
+    /// Low-level: apps do not need to call it. It may become internal before 1.0.
+    /// Throws `notConnected` unless the state is `.connected`, `commandLineBusy`
+    /// when the glasses do not answer, and `programDidNotStart` when the program
+    /// does not report ready.
     public func startLuaApp() async throws {
         guard connectionState == .connected else { throw BrilliantError.notConnected }
         connectionState = .luaLoading
@@ -569,11 +655,20 @@ public final class BrilliantManager {
         throw BrilliantError.commandLineBusy
     }
 
+    /// A one-byte control signal, sent bare like `breakSignal` (0x03) and
+    /// `resetSignal` (0x04). On Halo it deletes `main.lua` and restarts Lua.
+    /// Not checked against the firmware source; named for that observed effect.
+    /// Not `BrilliantMessageType.audioDataNonFinal`, which shares the value but
+    /// only ever comes from the glasses, behind the 0x01 prefix.
+    private static let eraseStartupProgramSignal: UInt8 = 0x05
+
     /// Deletes another app's startup program (`main.lua`) and restarts the
     /// glasses' Lua. Only for when they will not answer, and only when asked.
+    /// Does nothing unless a Halo is linked (`.connected`). Starts the kit's
+    /// program again 2 seconds later.
     public func removeStartupProgram() async {
         guard isHalo, connectionState == .connected else { return }
-        try? await write(Data([0x05]), acknowledged: false)
+        try? await write(Data([Self.eraseStartupProgramSignal]), acknowledged: false)
         logEvent("Removed the startup program")
         try? await Task.sleep(for: .seconds(2))
         launch()
@@ -597,7 +692,8 @@ public final class BrilliantManager {
         waiter.continuation.resume(with: result)
     }
 
-    /// Stops the glasses program.
+    /// Stops the glasses program. The state goes from `.ready` to `.connected`.
+    /// Throws if the write fails.
     public func stopLuaApp() async throws {
         try await write(Data([BrilliantMessageType.breakSignal.rawValue]), acknowledged: false)
         if connectionState == .ready { connectionState = .connected }
@@ -671,6 +767,12 @@ public final class BrilliantManager {
 
     // MARK: - Microphone and speaker
 
+    /// Turns the glasses' microphone on or off. Sound goes to `onAudioData`.
+    ///
+    /// On Halo it uses `haloMicrophoneRate`, `haloMicrophoneCodec`,
+    /// `haloMicrophoneEchoCancelling` and `haloMicrophoneQuiet`; set them first.
+    /// Turning it on also keeps a microphone the glasses started on waking.
+    /// Throws `notReady` unless the state is `.ready`.
     public func setMicrophoneEnabled(_ enabled: Bool) async throws {
         guard connectionState == .ready else { throw BrilliantError.notReady }
         let payload = isHalo ? haloMicrophonePayload(enabled) : Data([enabled ? 1 : 0])
@@ -712,6 +814,7 @@ public final class BrilliantManager {
         }
     }
 
+    /// The linked glasses have a speaker (Halo).
     public var hasSpeaker: Bool { isHalo }
 
     // MARK: - Power
@@ -866,6 +969,11 @@ public final class BrilliantManager {
     // MARK: - Camera
 
     /// Takes one photo and returns the JPEG. Throws if it does not arrive whole.
+    ///
+    /// The photo also goes to `onPhotoData`. To ask for a photo without waiting
+    /// for it, use `capturePhoto(quality:resolution:)`. Throws `notReady` unless
+    /// the state is `.ready`, `busy` while another photo is on its way, and
+    /// `photoFailed` when it fails or takes more than 12 seconds.
     /// - Parameter waitForSpeechGap: first wait, at most 2.5 s, for the glasses'
     ///   speaker to pause between words, as for a photo the model asked for.
     ///   A photo the user asked for (a double press) should not wait.
@@ -898,6 +1006,12 @@ public final class BrilliantManager {
     }
 
     /// Asks for a photo, delivered to `onPhotoData`. Halo takes 640 x 480 only.
+    ///
+    /// Returns once the request is sent, not when the photo arrives. To get the
+    /// JPEG back from the call, use `takePhoto(waitForSpeechGap:)`.
+    /// Throws `notReady` unless the state is `.ready`.
+    /// - Parameter quality: the firmware's JPEG quality level. Nil uses 2 on Halo, 3 on Frame.
+    /// - Parameter resolution: Frame only. Halo ignores it.
     public func capturePhoto(quality: UInt8? = nil, resolution: Int = 720) async throws {
         guard connectionState == .ready else { throw BrilliantError.notReady }
         photo.start()
@@ -957,6 +1071,8 @@ public final class BrilliantManager {
         }
     }
 
+    /// Blanks the display. On Halo this turns the lens off.
+    /// Throws `notReady` unless the state is `.ready`.
     public func clearDisplay() async throws {
         guard connectionState == .ready else { throw BrilliantError.notReady }
         if isHalo { try await show([]) } else { try await sendFrameText(" ") }
@@ -968,6 +1084,9 @@ public final class BrilliantManager {
     }
 
     /// Draws a 1-bit bitmap. Neither glasses program in use can show one yet.
+    ///
+    /// Not ready: throws `notSupported` on Halo, where bitmaps do not draw yet.
+    /// It may become internal before 1.0.
     public func displayBitmap(_ bitmap: FrameBitmap, x: Int = 16, y: Int = 16) async throws {
         guard connectionState == .ready else { throw BrilliantError.notReady }
         guard !isHalo else { throw BrilliantError.notSupported }
@@ -1247,23 +1366,41 @@ public final class BrilliantManager {
 
 // MARK: - Supporting Types
 
+/// Errors from `BrilliantManager` and `HaloSpeaker`. `errorDescription` is
+/// written for the user.
 public enum BrilliantError: Error, LocalizedError {
+    /// No link to the glasses, or it dropped during the call.
     case notConnected
+    /// Linked, but the glasses program is not running (state is not `.ready`).
     case notReady
+    /// These glasses cannot do that, for example a lens call on Frame.
     case notSupported
+    /// Something else is under way: a photo, a conversation keeping the glasses
+    /// awake, or a speaker stream. Try again later.
     case busy
+    /// The glasses program could not be found or uploaded.
     case invalidData
+    /// The message is too big for one write or for the protocol (64 KB).
     case payloadTooLarge
+    /// The glasses did not answer in time.
     case timeout
+    /// Bluetooth is off or not allowed. The kit does not throw this today;
+    /// Bluetooth trouble shows in `BrilliantManager.problem`.
     case bluetoothUnavailable
+    /// The glasses did not answer at their command line, probably because
+    /// another app's startup program holds them. See `removeStartupProgram()`.
     case commandLineBusy
+    /// The glasses program did not report ready. Holds the glasses' last
+    /// printed line, if any.
     case programDidNotStart(String?)
+    /// The photo did not arrive whole. Holds the reason.
     case photoFailed(String)
     /// The glasses' Bluetooth queue was full (ATT error 0x11) and stayed full.
     case glassesQueueFull
     /// The glasses could not start their speaker.
     case speakerFailed(String)
 
+    /// A sentence for the user.
     public var errorDescription: String? {
         switch self {
         case .notConnected: return "The glasses are not connected."

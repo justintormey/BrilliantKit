@@ -6,6 +6,7 @@ public struct HaloSpeakerStats: Sendable, Equatable {
     public var bleBytes: UInt32
     /// Bytes refused because the glasses' 8 KB ring was full.
     public var bleRejectedBytes: UInt32
+    /// Frames the glasses decoded.
     public var framesDecoded: UInt32
     /// Frames the decoder had to make up (packet-loss concealment).
     public var framesPLC: UInt32
@@ -32,14 +33,21 @@ public struct HaloSpeakerStats: Sendable, Equatable {
 /// frames and encoded on the phone, then written to the audio characteristic by a
 /// 10 ms timer that keeps about 100 ms ahead of what the glasses play
 /// (`SpeakerPacer`). Owned by `BrilliantManager` as `speaker`.
+///
+/// It is `@MainActor`. `VoiceSession` opens and closes the stream, and sets
+/// `onDrained` and `onFailed` while a conversation plays replies on the glasses
+/// (`end` sets them to nil).
 @MainActor
 public final class HaloSpeaker {
+    /// How the speaker stream is opened.
     public struct Settings: Sendable, Equatable {
+        /// 0 to 100.
         public var volume = 60
         /// Higher gain makes the frame buzz into the microphone.
         public var gain = 3
         /// 0, or 10-100. Never changed mid-stream: that restarts it and drops queued sound.
         public var budget = 50
+        /// Makes settings. Values out of range are kept in range when the stream opens.
         public init(volume: Int = 60, gain: Int = 3, budget: Int = 50) {
             self.volume = volume
             self.gain = gain
@@ -47,6 +55,7 @@ public final class HaloSpeaker {
         }
     }
 
+    /// Short tones `playCue(_:)` can play.
     public enum Cue: Sendable {
         /// 880 Hz, 120 ms: listening.
         case listening
@@ -54,6 +63,7 @@ public final class HaloSpeaker {
         case photo
     }
 
+    /// The speaker stream is open and takes sound from `play(_:)`.
     public private(set) var isArmed = false
     /// A reply is queued or may still be playing.
     public var isSpeaking: Bool { pacer.isSpeechPlaying(at: .now) }

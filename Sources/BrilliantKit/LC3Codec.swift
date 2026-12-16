@@ -3,24 +3,32 @@ import CLC3
 
 /// Errors from the LC3 encoder and decoder.
 public enum LC3Error: Error, Equatable {
+    /// liblc3 cannot use this rate, frame length or bitrate.
     case unsupportedConfiguration
+    /// The encoder was given a different number of samples than one frame holds.
     case wrongSampleCount(expected: Int, got: Int)
+    /// liblc3 returned this error code.
     case codecFailed(Int32)
 }
 
 /// One LC3 stream setup. The Halo uses `.halo` in both directions:
 /// 16 kHz mono, 10 ms frames, 32 kbps, so 160 samples and 40 bytes per frame.
 public struct LC3Configuration: Sendable, Equatable {
+    /// Samples per second.
     public var sampleRateHz: Int32
+    /// Frame length in microseconds (7500 or 10000).
     public var frameDurationUs: Int32
+    /// Bits per second.
     public var bitrate: Int32
 
+    /// Makes a setup. The defaults are Halo's.
     public init(sampleRateHz: Int32 = 16_000, frameDurationUs: Int32 = 10_000, bitrate: Int32 = 32_000) {
         self.sampleRateHz = sampleRateHz
         self.frameDurationUs = frameDurationUs
         self.bitrate = bitrate
     }
 
+    /// Halo's setup in both directions: 16 kHz, 10 ms, 32 kbps.
     public static let halo = LC3Configuration()
 
     /// Int16 samples in one frame (160 for `.halo`). 0 or less means the setup is not supported.
@@ -34,10 +42,14 @@ public struct LC3Configuration: Sendable, Equatable {
 /// Encodes 16-bit mono PCM into LC3 frames, using Google's liblc3.
 /// Keeps state between frames, so use one encoder per stream, from one thread or actor at a time.
 public final class LC3Encoder {
+    /// The setup this encoder was made with.
     public let configuration: LC3Configuration
     private let mem: UnsafeMutableRawPointer
     private let handle: lc3_encoder_t
 
+    /// Makes an encoder. Throws `LC3Error.unsupportedConfiguration` for a setup
+    /// liblc3 cannot use.
+    /// - Parameter disableLTPF: turns off the long-term postfilter.
     public init(_ configuration: LC3Configuration = .halo, disableLTPF: Bool = false) throws {
         let size = Int(lc3_encoder_size(configuration.frameDurationUs, configuration.sampleRateHz))
         guard size > 0, configuration.samplesPerFrame > 0, configuration.bytesPerFrame > 0 else {
@@ -103,10 +115,13 @@ public final class LC3Encoder {
 /// Keeps state between frames, so use one decoder per stream, from one thread or actor at a time,
 /// and make a new one when the stream restarts.
 public final class LC3Decoder {
+    /// The setup this decoder was made with.
     public let configuration: LC3Configuration
     private let mem: UnsafeMutableRawPointer
     private let handle: lc3_decoder_t
 
+    /// Makes a decoder. Throws `LC3Error.unsupportedConfiguration` for a setup
+    /// liblc3 cannot use.
     public init(_ configuration: LC3Configuration = .halo) throws {
         let size = Int(lc3_decoder_size(configuration.frameDurationUs, configuration.sampleRateHz))
         guard size > 0, configuration.samplesPerFrame > 0 else { throw LC3Error.unsupportedConfiguration }

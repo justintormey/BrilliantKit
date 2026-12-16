@@ -4,8 +4,14 @@ import Network
 
 /// Debug-only link to a virtual Halo run by `Tools/halo-emulator/bridge.py`.
 /// Each message on the wire is [4-byte length][kind][bytes].
+///
+/// This type exists in Debug builds only (`#if DEBUG`). Code that names it must
+/// be wrapped in `#if DEBUG` too, or Release builds will not compile. Pass one
+/// to `BrilliantManager(transport:)`. It connects over TCP to 127.0.0.1, so it
+/// works in the Simulator.
 @MainActor
 public final class EmulatorTransport: GlassesTransport {
+    /// Set by `BrilliantManager`. Called on the main actor.
     public var onEvent: ((GlassesTransportEvent) -> Void)?
 
     private let ports: [UInt16]
@@ -18,17 +24,23 @@ public final class EmulatorTransport: GlassesTransport {
         self.ports = ports
     }
 
+    /// The pair that stands for the emulator on `port`, named "Halo <port>".
+    /// Its ID is made from the port, so it stays the same between launches.
     public static func glasses(port: UInt16) -> DiscoveredGlasses {
         let id = UUID(uuidString: String(format: "00000000-0000-0000-0000-%012d", port))!
         return DiscoveredGlasses(id: id, name: "Halo \(port)")
     }
 
+    /// Reports one pair per port at once, whether or not an emulator is listening.
     public func startDiscovery() {
         for port in ports { onEvent?(.discovered(Self.glasses(port: port))) }
     }
 
+    /// Does nothing: discovery finishes at once.
     public func stopDiscovery() {}
 
+    /// Opens a TCP connection to the emulator for that pair. Reports
+    /// `.unknownGlasses` for an ID that is not one of the ports.
     public func connect(to id: UUID) {
         guard let port = ports.first(where: { Self.glasses(port: $0).id == id }) else {
             onEvent?(.unknownGlasses(id))
@@ -89,6 +101,7 @@ public final class EmulatorTransport: GlassesTransport {
         }
     }
 
+    /// Closes the connection. Sends no `.unlinked` event.
     public func disconnect() {
         connection?.cancel()
         connection = nil
@@ -98,15 +111,20 @@ public final class EmulatorTransport: GlassesTransport {
     /// What an iPhone usually negotiates at the low end.
     public var maxWriteLength: Int { linked ? 182 : 0 }
 
+    /// Sends one write to the glasses program. `acknowledged` is ignored: TCP
+    /// delivers every write. Throws `notConnected` or `payloadTooLarge`.
     public func write(_ data: Data, acknowledged: Bool) async throws {
         try await send(0, data)
     }
 
+    /// Sends one write to the emulated speaker. Throws `notConnected` or `payloadTooLarge`.
     public func writeSpeaker(_ data: Data) async throws {
         try await send(1, data)
     }
 
+    /// True while linked: there is no speaker backlog to wait for.
     public var canWriteSpeaker: Bool { linked }
+    /// Never called: `canWriteSpeaker` does not go false while linked.
     public var onSpeakerRoom: (() -> Void)?
 
     /// Hands the write to the connection straight away, so two writes can never swap.

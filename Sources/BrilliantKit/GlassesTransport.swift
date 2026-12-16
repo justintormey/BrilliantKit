@@ -2,18 +2,23 @@ import Foundation
 
 /// A pair of glasses that can be chosen.
 public struct DiscoveredGlasses: Identifiable, Equatable, Sendable {
+    /// The ID iOS gave this pair. Stays the same for this phone until the pair is forgotten.
     public let id: UUID
+    /// The name the glasses advertise.
     public let name: String
 
+    /// Makes a pair, as for a custom transport or a test.
     public init(id: UUID, name: String) {
         self.id = id
         self.name = name
     }
 }
 
+/// What a `GlassesTransport` reports to `BrilliantManager` through `onEvent`.
 public enum GlassesTransportEvent: Sendable {
     /// Bluetooth is off, refused or missing. The text is for the user.
     case unavailable(String)
+    /// A pair was found while looking.
     case discovered(DiscoveredGlasses)
     /// This phone no longer knows the glasses with this ID.
     case unknownGlasses(UUID)
@@ -21,6 +26,7 @@ public enum GlassesTransportEvent: Sendable {
     case linked(BrilliantDeviceType)
     /// The link ended or never formed. Nil when there is no useful reason.
     case unlinked(String?)
+    /// Bytes the glasses sent.
     case received(Data)
 }
 

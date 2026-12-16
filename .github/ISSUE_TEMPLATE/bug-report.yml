@@ -1,0 +1,33 @@
+name: Bug report
+description: Something in the package is wrong, in the emulator or in code.
+labels: ["bug"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: BrilliantKit version
+      placeholder: "0.8.1"
+    validations:
+      required: true
+  - type: dropdown
+    id: where
+    attributes:
+      label: Where
+      options: [Real glasses, Emulator (Tools/halo-emulator), Building or compiling, Documentation]
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what you expected
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps or code to reproduce
+      render: swift
+  - type: input
+    id: env
+    attributes:
+      label: Xcode, iOS and (for glasses) firmware versions

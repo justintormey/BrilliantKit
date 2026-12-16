@@ -4,11 +4,18 @@ import Observation
 /// WebSocket client for Google's Gemini Multimodal Live API (bidirectional
 /// audio + vision). Began as a Swift port of CitizenOneX's `gemini_realtime.dart`
 /// and `audio_data_extractor.dart` (BSD-3-Clause, see THIRD_PARTY_NOTICES.md).
+///
+/// It is `@MainActor`, and every callback runs on the main actor. The client
+/// inside a `VoiceSession` (`VoiceSession.gemini`) has its callbacks set by the
+/// session: do not replace them.
 @MainActor
 @Observable
 public final class GeminiRealtimeClient {
     // Connection state
+
+    /// The socket is open (or opening). False after `disconnect` or a dropped link.
     public private(set) var isConnected = false
+    /// Gemini confirmed the setup message, so it is ready for sound.
     public private(set) var isSetupComplete = false
     private var isDisconnecting = false
 
@@ -40,15 +47,26 @@ public final class GeminiRealtimeClient {
     private var reconnectTask: Task<Void, Never>?
     private let maxReconnectAttempts = 5
 
-    // Event logging callbacks
+    // Callbacks, all on the main actor.
+
+    /// A line of the client's log, in plain words, for a debug screen.
     public var onEvent: ((String) -> Void)?
+    /// Reply sound has arrived. Read it with `getResponseAudioChunk()` until that
+    /// returns nil: 24 kHz mono 16-bit PCM.
     public var onAudioReady: (() -> Void)?
-    public var onTextReceived: ((String) -> Void)?  // text responses
-    public var onTurnComplete: (() -> Void)?        // Gemini finished speaking
-    public var onInterrupted: (() -> Void)?         // The user talked over Gemini
-    public var onConnectionLost: (() -> Void)?      // Dropped; trying again
+    /// Text parts of a reply (not the spoken transcript; see `onOutputTranscript`).
+    public var onTextReceived: ((String) -> Void)?
+    /// Gemini finished its turn: the whole reply has arrived.
+    public var onTurnComplete: (() -> Void)?
+    /// The user talked over Gemini. Queued reply sound has been dropped; stop
+    /// playing what is left.
+    public var onInterrupted: (() -> Void)?
+    /// The connection dropped. The client is trying again.
+    public var onConnectionLost: (() -> Void)?
+    /// A dropped connection was opened again.
     public var onReconnected: (() -> Void)?
-    public var onGaveUp: (() -> Void)?              // Stopped trying
+    /// The client stopped trying to reconnect after 5 attempts.
+    public var onGaveUp: (() -> Void)?
 
     /// Function/tool declarations advertised to Gemini at setup. Set before
     /// `connect`. Build entries with `GeminiRealtimeClient.functionDeclaration(...)`.
@@ -71,6 +89,7 @@ public final class GeminiRealtimeClient {
     /// Incremental transcript of GEMINI's spoken reply (when transcription enabled).
     public var onOutputTranscript: ((String) -> Void)?
 
+    /// Makes a client. Nothing connects until `connect`.
     public init() {}
 
     // MARK: - Public API
@@ -558,10 +577,14 @@ public final class GeminiRealtimeClient {
 /// A single function call Gemini requested. `args` holds the decoded JSON
 /// arguments; use `stringArg(_:)` for the common string-parameter case.
 public struct GeminiToolCall {
+    /// Gemini's ID for this call. Pass it back in `sendToolResponse`.
     public let id: String
+    /// The name of the declared function Gemini wants called.
     public let name: String
+    /// The arguments, decoded from JSON.
     public let args: [String: Any]
 
+    /// Makes a call by hand, as for a test.
     public init(id: String, name: String, args: [String: Any]) {
         self.id = id
         self.name = name
@@ -574,6 +597,7 @@ public struct GeminiToolCall {
     }
 }
 
+/// Helpers for building tool declarations.
 public extension GeminiRealtimeClient {
     /// Build a Gemini function declaration whose parameters are all strings.
     /// Covers the common case (e.g. `checkOffItem(name:)`). `parameters` maps
@@ -601,6 +625,7 @@ public extension GeminiRealtimeClient {
 
 // MARK: - Supporting Types
 
+/// The prebuilt Gemini voices. The raw value is the name Gemini expects.
 public enum GeminiVoice: String, CaseIterable, Sendable {
     case puck = "Puck"
     case charon = "Charon"
@@ -608,6 +633,7 @@ public enum GeminiVoice: String, CaseIterable, Sendable {
     case fenrir = "Fenrir"
     case aoede = "Aoede"
 
+    /// The name with a one-word description, for a picker.
     public var displayName: String {
         switch self {
         case .puck: return "Puck (Friendly)"
@@ -619,15 +645,25 @@ public enum GeminiVoice: String, CaseIterable, Sendable {
     }
 }
 
+/// Errors from `GeminiRealtimeClient`.
 public enum GeminiError: Error, LocalizedError {
+    /// The endpoint address is not valid. Not thrown today.
     case invalidURL
+    /// A message could not be turned into JSON.
     case encodingFailed
+    /// There is no open connection to send on.
     case notConnected
+    /// A message from Gemini could not be read. Not thrown today.
     case decodingFailed
+    /// Gemini did not confirm the setup in time.
     case setupFailed
+    /// Gemini closed the connection, often for a bad API key. Holds Gemini's reason, if it gave one.
     case refused(String?)
+    /// The connection timed out. Not thrown today: a timeout arrives as a
+    /// `URLError` or as `setupFailed`.
     case timeout
 
+    /// A sentence for the user.
     public var errorDescription: String? {
         switch self {
         case .invalidURL: return "Invalid Gemini API URL"
