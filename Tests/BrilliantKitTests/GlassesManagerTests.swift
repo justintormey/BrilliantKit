@@ -966,4 +966,33 @@ final class GlassesManagerTests: XCTestCase {
         XCTAssertFalse(manager.micStartedByGlasses)
         XCTAssertEqual(manager.takeWakeAudio().count, 0, "the unclaimed sound is dropped")
     }
+
+    func testListenOnWakeFollowsWhatPutTheGlassesToSleep() async throws {
+        let manager = await sleepy()
+        manager.standbyPolicy = HaloStandbyPolicy(soundWake: true, listenOnWake: false)
+        await until { self.fake.count(of: 0x32) == 1 }
+        fake.onWrite = { data in
+            if data.count > 4, data[1] == 0x32, data[4] & 4 != 0 { self.fake.reply([1, 0x10, 0]) }
+        }
+        // Asked to listen on wake: the glasses start their microphone when a voice wakes them.
+        try await manager.enterStandby(soundWake: true, listenOnWake: true)
+        fake.reply([1, 0xFE, 1])
+        XCTAssertTrue(manager.micStartedByGlasses)
+        try await manager.setMicrophoneEnabled(false)
+        // The idle policy's own standby does not listen, so its wake starts nothing.
+        fake.reply([1, 0x10, 0])
+        fake.reply([1, 0xFE, 2])
+        XCTAssertFalse(manager.micStartedByGlasses, "the policy said not to listen on wake")
+    }
+
+    func testHeartbeatWhenTheStandbyMessageWasLost() async throws {
+        let manager = await sleepy()
+        try await manager.show(LensLayout.message("STILL HERE"))
+        let lens = fake.count(of: 0x21)
+        fake.reply([1, 0xFE, 0])   // asleep, though the 0x10 never came
+        XCTAssertEqual(manager.powerState, .standby)
+        fake.reply([1, 0xFE, 2])
+        XCTAssertEqual(manager.powerState, .awake)
+        await until { self.fake.count(of: 0x21) == lens + 1 }   // the blanked lens is drawn again
+    }
 }
