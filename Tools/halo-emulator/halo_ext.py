@@ -55,8 +55,10 @@ class ExtSoundStub(SoundStub):
     def __init__(self, stop_event) -> None:
         super().__init__(stop_event)
         self.tones: list[int] = []
+        self.asked = 0
 
     def play_async(self, name: Any = None, opts: Any = None) -> object:
+        self.asked += 1  # every try, also those the firmware refuses as busy
         result = super().play_async(name, opts)
         if result is True:
             seed = opts["seed"] if opts is not None else None
@@ -82,6 +84,7 @@ class ExtSpeakerStub(SpeakerStub):
         self._lock = threading.Lock()
         self._ring = bytearray()
         self._player: threading.Thread | None = None
+        self._generation = 0  # one player thread per start(); an older one stops
         self.config: dict = {}
         self.received = bytearray()  # every frame played, in order
         self.writes: list[int] = []  # the size of every write, refused ones too
@@ -104,18 +107,23 @@ class ExtSpeakerStub(SpeakerStub):
         super().start(cfg)
         self.config = {key: cfg[key] for key in
                        ("encoder", "sample_rate", "channels", "duration", "bitrate", "volume", "gain", "budget")}
-        if self._use_lc3 and (self._player is None or not self._player.is_alive()):
-            self._player = threading.Thread(target=self._play, daemon=True)
+        if self._use_lc3:
+            # A new thread each time: after a quick stop() and start() (a flush) the
+            # old thread may be on its way out and must not be counted on.
+            with self._lock:
+                self._generation += 1
+                generation = self._generation
+            self._player = threading.Thread(target=self._play, args=(generation,), daemon=True)
             self._player.start()
 
-    def _play(self) -> None:
-        """Plays one frame per 10 ms for as long as the stream runs."""
+    def _play(self, generation: int) -> None:
+        """Plays one frame per 10 ms for as long as this stream runs."""
         started, played = time.monotonic(), 0
-        while self._streaming:
+        while self._streaming and self._generation == generation:
             due = int((time.monotonic() - started) / 0.01)
             with self._lock:
                 size = self._lc3_frame_bytes * self._channels
-                while played < due and self._streaming and size:
+                while played < due and self._streaming and self._generation == generation and size:
                     played += 1
                     if len(self._ring) >= size:
                         self.received += self._ring[:size]

@@ -228,11 +228,17 @@ public final class HaloSpeaker {
 
     /// The glasses' speaker counters. Waits up to 1 s for the answer.
     public func stats() async throws -> HaloSpeakerStats {
-        try await sendControl(Data([3]))
         let id = UUID()
+        // Waiting before asking, so an answer that comes back quickly is not missed.
         return try await withCheckedThrowingContinuation { continuation in
             statsWaiters[id] = continuation
             Task { [weak self] in
+                do {
+                    try await self?.sendControl(Data([3]))
+                } catch {
+                    self?.statsWaiters.removeValue(forKey: id)?.resume(throwing: error)
+                    return
+                }
                 try? await Task.sleep(for: .seconds(1))
                 self?.statsWaiters.removeValue(forKey: id)?.resume(throwing: BrilliantError.timeout)
             }

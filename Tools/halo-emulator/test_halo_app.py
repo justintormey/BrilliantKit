@@ -543,6 +543,8 @@ def test_speaker_start_stop_flush(halo):
     before = len(speaker.received)
     time.sleep(0.2)
     assert len(speaker.received) == before  # nothing left to play
+    halo.emu.speaker_ble(bytes([9]) * 400)  # sound sent after the ack still plays
+    assert until(lambda: bytes(speaker.received[before:]) == bytes([9]) * 400)
     stats = stats_of(halo.sent(SPEAKER_STATS)[0])
     assert stats["ble_bytes"] == 1200 + 8000 and stats["ble_rejected_bytes"] == 0
     assert stats["frames_decoded"] >= 30
@@ -582,6 +584,7 @@ def test_no_tone_while_speaker_streams(halo):
     assert until(lambda: halo.sent(PHOTO_END), 8)
     assert halo.emu._microphone._streaming
     assert halo.emu._sound.tones == []
+    assert halo.emu._sound.asked == 0  # the program did not even try (0.8.33 would play over the stream)
     halo.send(message(SPEAKER, b"\x00"))
     assert until(lambda: not halo.emu._speaker._streaming)
     halo.send(message(TAKE_PHOTO, b"\x02"))
