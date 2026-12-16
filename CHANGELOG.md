@@ -8,7 +8,7 @@ Documentation and project upkeep only; no change to how the kit behaves.
 
 - Docs: the README shows the glasses on their own, without Gemini; how to run your own app against the emulator; a sample that shows errors instead of ignoring them; which callbacks the kit takes over; a custom tool; and a support table. `LensPager`, which is not public, is gone from the type table.
 - Docs: doc comments on the public API, and CONTRIBUTING.md.
-- Issue templates, including a report for real glasses, and a CI workflow for the glasses-program tests, the build and the Swift unit tests.
+- Issue templates, including a report for real glasses, and a CI workflow that runs the glasses-program tests and compiles the package and its Swift tests.
 - Tests: the README's code samples are compiled as part of the tests.
 - Docs: the package needs Xcode 26 or newer (Swift 6.2), not Xcode 16 as the README said.
 

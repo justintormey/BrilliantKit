@@ -19,7 +19,7 @@ jobs:
         working-directory: Tools/halo-emulator
 
   swift:
-    name: Swift build and unit tests
+    name: Swift build (package, tests and README samples)
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
@@ -28,9 +28,8 @@ jobs:
           XCODE=$(ls -d /Applications/Xcode_2[6-9]*.app | sort -V | tail -1)
           sudo xcode-select -s "$XCODE"
           xcodebuild -version
+      # Builds the package and compiles every test, including the README's samples.
+      # The tests themselves run locally with Tools/halo-emulator/run.sh: several
+      # need sound hardware, which GitHub's Mac runners do not have.
       - name: Build
-        run: xcodebuild build -scheme BrilliantKit -destination 'generic/platform=iOS Simulator' -quiet
-      - name: Unit tests (the virtual-Halo tests run locally with Tools/halo-emulator/run.sh)
-        run: |
-          SIM=$(xcrun simctl list devices available | grep -E '^ +iPhone' | tail -1 | grep -oE '[0-9A-F-]{36}')
-          xcodebuild test -scheme BrilliantKit -destination "id=$SIM" -quiet
+        run: xcodebuild build-for-testing -scheme BrilliantKit -destination 'generic/platform=iOS Simulator' -quiet

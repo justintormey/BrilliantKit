@@ -23,7 +23,7 @@ cd Tools/halo-emulator && .venv/bin/python -m pytest -q -p no:cacheprovider   # 
 xcodebuild test -scheme BrilliantKit -destination 'platform=iOS Simulator,name=iPhone 17'   # Swift unit tests only; use any iPhone simulator you have
 ```
 
-Continuous integration runs the glasses-program tests, the build and the Swift unit tests on every pull request. Run `run.sh` yourself before asking for review: CI does not run the virtual-Halo tests.
+Continuous integration runs the glasses-program tests and compiles the package and all its Swift tests on every pull request. It does not run the Swift tests, because several need sound hardware that GitHub's Macs lack, so run `run.sh` yourself before asking for review.
 
 ## Rules for changes
 
