@@ -283,4 +283,36 @@ final class GlassesManagerTests: XCTestCase {
         fake.reply([1, 0x05, 1, 2, 3, 4])
         XCTAssertEqual(heard.last, Data([1, 2, 3, 4]))
     }
+
+    func testMicrophoneOnAgainKeepsTheRunningLC3Stream() async throws {
+        fake.inRange = [a]
+        let manager = manager()
+        var heard: [Data] = []
+        manager.onAudioData = { heard.append($0) }
+        await manager.connectAndPrepare()
+        manager.haloMicrophoneCodec = .lc3
+        try await manager.setMicrophoneEnabled(true)
+
+        let encoder = try LC3Encoder()
+        let frame = Data(try encoder.encode([Int16](repeating: 0, count: 160)))
+        fake.reply([1, 0x11, 0] + Array(frame))
+        // "On" again while on: the glasses keep the stream, so the decoder keeps its
+        // place and still sees packet 1 as lost.
+        try await manager.setMicrophoneEnabled(true)
+        fake.reply([1, 0x11, 2] + Array(frame))
+        XCTAssertEqual(heard.last?.count, 2 * 320)
+
+        // The glasses lost their microphone (no MIC_END): the next "on" is a new stream,
+        // so a sequence that would look like a one-packet gap is not concealed.
+        fake.reply([1, 0x0e, 2] + Array("gone".utf8))
+        try await manager.setMicrophoneEnabled(true)
+        fake.reply([1, 0x11, 4] + Array(frame))
+        XCTAssertEqual(heard.last?.count, 320)
+
+        // Off and on again: a new stream too.
+        try await manager.setMicrophoneEnabled(false)
+        try await manager.setMicrophoneEnabled(true)
+        fake.reply([1, 0x11, 6] + Array(frame))
+        XCTAssertEqual(heard.last?.count, 320)
+    }
 }

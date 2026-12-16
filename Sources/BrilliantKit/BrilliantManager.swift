@@ -178,6 +178,8 @@ public final class BrilliantManager {
     private var photoWaiter: (id: UUID, continuation: CheckedContinuation<Data, Error>)?
     private var photo = PhotoAssembler()
     private var micDecoder = LC3MicDecoder()
+    /// The last microphone message asked for "on" and the glasses' stream is still running.
+    private var microphoneAsked = false
     private var lastLuaText: String?
 
     /// - Parameter restoreIdentifier: pass one only if the app has the
@@ -296,7 +298,7 @@ public final class BrilliantManager {
         deviceType = .unknown
         batteryLevel = nil
         capabilities = []
-        micDecoder.reset()
+        forgetMicrophoneStream()
         lastWrite = nil
         replies = []
         finishReply(.failure(BrilliantError.notConnected))
@@ -546,8 +548,11 @@ public final class BrilliantManager {
         guard connectionState == .ready else { throw BrilliantError.notReady }
         let payload = isHalo ? haloMicrophonePayload(enabled) : Data([enabled ? 1 : 0])
         // A new stream starts with a new decoder: a stale one gives silence for seconds.
-        if enabled { micDecoder.reset() }
+        // "On" while already on keeps the running stream (the glasses ignore it, or
+        // restart it with MIC_END first for a new config), so its decoder stays.
+        if enabled && !microphoneAsked { micDecoder.reset() }
         try await send(.microphoneControl, payload)
+        microphoneAsked = enabled
         logEvent("Microphone \(enabled ? "on" : "off")")
     }
 
@@ -721,6 +726,7 @@ public final class BrilliantManager {
                 capabilities = []
                 firmwareVersion = String(data: payload.dropFirst(), encoding: .utf8)
             }
+            forgetMicrophoneStream()   // a program that just started has its microphone off
             logEvent("Halo firmware \(firmwareVersion ?? "unknown")")
             finishReady(.success(()))
 
@@ -774,12 +780,19 @@ public final class BrilliantManager {
         handler?()
     }
 
+    /// The glasses' microphone stream ended without MIC_END: the next "on" starts afresh.
+    private func forgetMicrophoneStream() {
+        microphoneAsked = false
+        micDecoder.reset()
+    }
+
     private func noticed(code: UInt8, text: String) {
         logEvent("Glasses notice \(code): \(text)")
         switch code {
         case 1:
             finishPhoto(.failure(BrilliantError.photoFailed(text)))
         case 2:
+            forgetMicrophoneStream()
             onMicrophoneLost?(text)
         case 3:
             // The program ended by itself. Start it again, but not for ever.
