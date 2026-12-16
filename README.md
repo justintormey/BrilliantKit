@@ -83,4 +83,6 @@ How it works and why: [docs/design.md](docs/design.md).
 
 ## License
 
-[MIT](LICENSE), except the parts derived from CitizenOneX's BSD-licensed work, listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). An app that includes BrilliantKit must carry that notice.
+[MIT](LICENSE), except the parts derived from CitizenOneX's BSD-licensed work and Google's Apache-2.0 [liblc3](https://github.com/google/liblc3) codec in `Sources/CLC3`, both listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). An app that includes BrilliantKit must carry those notices.
+
+LC3 is a Bluetooth SIG codec, and other companies hold patents on it. liblc3's licence grants Google's patents only. BrilliantKit is a personal, non-commercial project and accepts that risk; it does not solve it. Check the LC3 patent position before you ship BrilliantKit in a product.

@@ -13,15 +13,27 @@ let package = Package(
         )
     ],
     targets: [
+        // Google liblc3, vendored unmodified (Sources/CLC3/VENDORED.md). Apache-2.0.
+        .target(
+            name: "CLC3",
+            path: "Sources/CLC3",
+            exclude: ["LICENSE", "VENDORED.md"],
+            sources: ["src"],
+            publicHeadersPath: "include",
+            cSettings: [
+                .define("LC3_PLUS", to: "0"),     // Bluetooth LC3 only: no 2.5/5 ms frames
+                .define("LC3_PLUS_HR", to: "0")   // no 48k/96k high-resolution mode
+            ]
+        ),
         .target(
             name: "BrilliantKit",
-            dependencies: [],
+            dependencies: ["CLC3"],
             path: "Sources/BrilliantKit",
             resources: [.copy("Resources/halo_app.lua")]
         ),
         .testTarget(
             name: "BrilliantKitTests",
-            dependencies: ["BrilliantKit"],
+            dependencies: ["BrilliantKit", "CLC3"],
             path: "Tests/BrilliantKitTests"
         )
     ]
