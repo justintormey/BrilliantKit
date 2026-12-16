@@ -55,16 +55,20 @@ With `VoiceSessionConfig.replyOutput = .automatic` (the default), replies play f
 - The speaker is opened once per conversation and closed at its end or at standby. Between replies the firmware plays silence, which keeps the echo canceller's reference steady.
 - Gemini's 24 kHz sound is resampled to 16 kHz with `AVAudioConverter` and encoded as LC3 (10 ms, 32 kbps, 40 bytes a frame).
 - A 10 ms main-actor timer drives `SpeakerPacer`: once a reply has 500 ms queued on the phone (or after 700 ms), it keeps 10 frames (100 ms) ahead in the glasses' ring and never more than 30, because the amplifier has only four buffers and plays silence when the ring runs dry.
-- The microphone stays on while the glasses speak, with the firmware's echo canceller, and Gemini's own voice detection interrupts the reply. Hush and `interrupted` flush the glasses' ring; the program acknowledges a flush before new audio is sent.
+- The microphone stays on while the glasses speak, with the firmware's echo canceller, and Gemini's own voice detection interrupts the reply. Hush and `interrupted` flush the glasses' ring; the program acknowledges a flush (0x0F, the same message as a stats answer, so the kit matches answers to requests in order) and new audio waits for the answer to the latest flush, or 300 ms.
 - The microphone starts first, without its start tone, so no words are lost while the speaker opens; the listening cue then plays through the speaker stream.
 - A `look` photo waits up to 2.5 seconds for a pause in the reply. A double-press photo does not wait.
+- When the speaker fails, the link drops, the glasses go to standby or their program restarts mid-reply, what was still queued on the phone is decoded and plays on the iPhone (`HaloSpeaker.takeUnplayed()`); what was already in the glasses' ring is lost. Reply audio that arrives while the speaker opens plays on the iPhone.
+- The last part frame of a reply is padded with silence only once no audio has come for 150 ms, so a late chunk mid-reply is not split by padding.
 
 ## Standby
 
 - `standbyPolicy` sends the glasses an idle policy, and the glasses run it themselves, so it works with the phone locked and the app suspended. While a conversation runs, `keepsAwake` turns it off.
 - In standby the glasses wake on the button, on a voice (with `soundWake`, above 85 dB, never while charging) or on any write. Every 15 seconds they wake briefly and send a heartbeat (`0xFE 00`) and, every 2 minutes or when charging changes, the battery.
 - With `listenOnWake` the glasses start the microphone on waking, with its tone, and stop it themselves after 5 seconds unless the app takes it. The words that woke them are not caught: the microphone starts after the wake.
-- When the link drops for 10 seconds with nothing running, the glasses go to standby on their own. This is the one power behavior apps do not opt into.
+- When the link drops for 10 seconds with nothing running, the glasses go to standby on their own. This is the one power behavior apps do not opt into. A press then wakes them and shows NO PHONE CONNECTED.
+- An asked-for standby (`enterStandby`) uses its own sound-wake and listen-on-wake settings once; the idle policy's stay as they were.
+- If the firmware refuses to sleep, the program stays awake and sends a keepalive with wake code 4, so the phone knows. Wake codes the program sends: 0 heartbeat, 1 sound, 2 button, 4 anything else (charger included); taps do not wake it.
 - Before writing to glasses in standby the kit sends WAKE (`0x33`) and waits up to 1.5 seconds for the keepalive, because a waking write may be consumed rather than delivered.
 
 ## Text position

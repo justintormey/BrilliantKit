@@ -187,7 +187,8 @@ public final class BrilliantManager {
     public var standbyPolicy: HaloStandbyPolicy? { didSet { if standbyPolicy != oldValue { sendPolicy() } } }
     /// Holds off the idle policy, as while a conversation runs.
     public var keepsAwake = false { didSet { if keepsAwake != oldValue { sendPolicy() } } }
-    /// The glasses woke by themselves: a press, a voice, a tap, the charger or the phone.
+    /// The glasses woke by themselves: a press (`.button`), a voice (`.sound`) or
+    /// anything else, the phone included (`.bluetooth`). Taps do not wake them.
     public var onWake: ((HaloWakeSource) -> Void)?
     /// The last standby heartbeat.
     public private(set) var lastKeepalive: Date?
@@ -789,7 +790,7 @@ public final class BrilliantManager {
         listensOnWake = powerState == .enteringStandby ? requestedListenOnWake : policyListensOnWake
         powerState = .standby
         lensBlankedByStandby = true
-        if let charging { isCharging = charging == 1 }
+        if let charging, capabilities.contains(.chargingReport) { isCharging = charging == 1 }
         forgetMicrophoneStream()   // the glasses stopped their microphone
         micStartedByGlasses = false
         if speaker.isArmed { speaker.linkDropped() }   // and their speaker
@@ -1130,6 +1131,7 @@ public final class BrilliantManager {
                 programIsStale = true
             }
             forgetMicrophoneStream()   // a program that just started has its microphone off
+            speaker.linkDropped()      // and no speaker stream
             logEvent("Halo firmware \(firmwareVersion ?? "unknown")")
             if let firmwareAdvice { logEvent(firmwareAdvice) }
             finishReady(.success(()))
@@ -1137,7 +1139,10 @@ public final class BrilliantManager {
         case .batteryStatus:
             // [level][charging]; level 0 is unknown, so the last one stays.
             if let level = payload.first, level > 0 { batteryLevel = Int(level) }
-            if payload.count >= 2 { isCharging = payload[payload.startIndex + 1] == 1 }
+            // Firmware that cannot tell sends 0, which is not "not charging".
+            if payload.count >= 2, capabilities.contains(.chargingReport) {
+                isCharging = payload[payload.startIndex + 1] == 1
+            }
             batteryUpdatedAt = Date()
             onBatteryChanged?(batteryLevel, isCharging)
 
@@ -1216,6 +1221,7 @@ public final class BrilliantManager {
         case 3:
             // The program ended by itself. Start it again, but not for ever.
             lastLuaText = text
+            speaker.linkDropped()   // its speaker stream went with it
             finishReady(.failure(BrilliantError.programDidNotStart(text)))
             finishPhoto(.failure(BrilliantError.notReady))
             guard connectionState == .ready else { return }

@@ -505,12 +505,16 @@ public final class VoiceSession {
         lastActivity = Date()
     }
 
-    /// The glasses' speaker failed or the link stopped taking sound: the iPhone takes over.
+    /// The glasses' speaker failed, or its stream ended mid-reply: the iPhone takes
+    /// over, starting with what the glasses had not played yet.
     private func speakerFailed(_ reason: String) {
+        let rest = glasses?.speaker.takeUnplayed() ?? Data()
         guard isActive, replyRoute == .glasses else { return }
         log("Glasses speaker: \(reason) Replies play on the iPhone.")
         replyRoute = .phone
+        if !rest.isEmpty, !isHushed, config?.speaksReplies == true, audio.isRunning { audio.play(rest) }
         isSpeaking = audio.isPlaying
+        lastActivity = Date()
     }
 
     // MARK: - Tools

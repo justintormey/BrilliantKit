@@ -7,9 +7,11 @@ public enum HaloWakeSource: UInt8, Sendable {
     /// A voice or another loud sound (sound wake).
     case sound
     case button
+    /// Not sent by the kit's program: taps do not wake the glasses.
     case tap
-    /// A Bluetooth write or a phone connecting, or anything else.
+    /// A Bluetooth write or a phone connecting, or anything else (the charger too).
     case bluetooth
+    /// Not sent by the kit's program: a charger wake is reported as `.bluetooth`.
     case charger
 }
 

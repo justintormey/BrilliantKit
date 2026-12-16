@@ -52,6 +52,22 @@ public struct AudioUpsampler {
         return encode(outputSamples)
     }
 
+    /// Upsample 16 kHz samples to 24 kHz PCM (16-bit little-endian) by linear
+    /// interpolation, as when sound meant for the glasses plays on the iPhone.
+    public static func upsample16kTo24k(_ samples: [Int16]) -> Data {
+        guard !samples.isEmpty else { return Data() }
+        let count = samples.count * 3 / 2
+        var output: [Int16] = []
+        output.reserveCapacity(count)
+        for j in 0..<count {
+            let position = j * 2   // in thirds of an input sample
+            let i = position / 3, fraction = Int32(position % 3)
+            let a = Int32(samples[i]), b = Int32(samples[min(i + 1, samples.count - 1)])
+            output.append(Int16(a + (b - a) * fraction / 3))
+        }
+        return encode(output)
+    }
+
     /// Downsample 24 kHz PCM to 16 kHz (e.g. routing Gemini's reply to a
     /// 16 kHz sink). Approximate 2:3 resampler via fractional linear interpolation.
     public static func downsample24kTo16k(_ input: Data) -> Data {

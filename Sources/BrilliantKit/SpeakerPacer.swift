@@ -10,7 +10,8 @@ import Foundation
 /// 2. The glasses play one frame per 10 ms from the start of the burst. The pacer keeps
 ///    `leadFrames` (100 ms) ahead of that, catching up by at most 4 frames a tick, and
 ///    never more than `maxLeadFrames` (1,200 B of the glasses' 8 KB ring).
-/// 3. A tick with no room to write counts as busy; 60 in a row means the link is lost.
+/// 3. A tick with no room to write (or a write too short for one frame) counts as busy;
+///    60 in a row means the link is lost.
 /// 4. When the queue is empty, one silence frame a tick for 80 ticks, then `finished`.
 /// 5. More than 50 ms behind (the phone stalled): start counting again from now, since the
 ///    glasses have already filled the gap with silence.
@@ -94,7 +95,8 @@ struct SpeakerPacer: Sendable {
             sent = 0
             self.waitingSince = nil
         }
-        guard canWrite else {
+        // A link that cannot take one whole frame in a write is as good as busy.
+        guard canWrite, maxWriteLength >= Self.frameBytes else {
             busy += 1
             if busy >= Self.busyTicksForLoss { linkLost = true }
             return nil
@@ -138,6 +140,11 @@ struct SpeakerPacer: Sendable {
             return nil
         }
         return data
+    }
+
+    /// The speech frames not yet written, oldest first.
+    func queuedSpeech() -> [[UInt8]] {
+        queue[head...].filter { $0.kind == .speech }.map(\.frame)
     }
 
     /// Drops every queued frame; the next frame waits for the prebuffer again.

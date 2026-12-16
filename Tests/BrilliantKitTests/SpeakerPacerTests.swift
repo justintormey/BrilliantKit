@@ -156,4 +156,22 @@ final class SpeakerPacerTests: XCTestCase {
         XCTAssertEqual(run(&pacer, ticks: 69, start: 20), [Int](repeating: 0, count: 69))
         XCTAssertNotNil(pacer.tick(now: at(720), canWrite: true, maxWriteLength: 182))
     }
+
+    func testWritesTooShortForAFrameCountAsBusy() {
+        var pacer = SpeakerPacer()
+        pacer.enqueue(frames(100), kind: .speech, now: at(0))
+        for i in 0..<59 { XCTAssertNil(pacer.tick(now: at(i * 10), canWrite: true, maxWriteLength: 20)) }
+        XCTAssertFalse(pacer.linkLost)
+        _ = pacer.tick(now: at(590), canWrite: true, maxWriteLength: 20)
+        XCTAssertTrue(pacer.linkLost, "a link that can never take a frame would keep the timer running for ever")
+    }
+
+    func testQueuedSpeechLeavesOutSilenceAndCues() {
+        var pacer = SpeakerPacer()
+        pacer.enqueue(frames(3), kind: .silence, now: at(0))
+        pacer.enqueue(frames(2, from: 3), kind: .speech, now: at(0))
+        pacer.enqueue(frames(1, from: 5), kind: .cue, now: at(0))
+        pacer.enqueue(frames(2, from: 6), kind: .speech, now: at(0))
+        XCTAssertEqual(pacer.queuedSpeech().map { $0[0] }, [3, 4, 6, 7])
+    }
 }

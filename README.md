@@ -6,7 +6,7 @@ Unofficial. Not affiliated with or endorsed by Brilliant Labs or Google; product
 
 ## Status
 
-Version 0.8.0. It passes its tests in Brilliant's Halo emulator, and has held conversations with the real Gemini service, photos included, through that virtual Halo. **It has not yet run on a real Halo**, so the speaker, echo cancelling, standby and sound wake added in 0.8.0 are tested only in the emulator. The API may change before 1.0.
+Version 0.8.1. It passes its tests in Brilliant's Halo emulator, and has held conversations with the real Gemini service, photos included, through that virtual Halo. **It has not yet run on a real Halo**, so the speaker, echo cancelling, standby and sound wake added in 0.8.0 are tested only in the emulator. The API may change before 1.0.
 
 - Replies play from Halo's own speaker when the glasses can cancel their echo, so you can talk over a reply. Otherwise they play on the iPhone, and with its loudspeaker you cannot talk over a reply, because the glasses would hear it too. Headphones avoid this.
 - The glasses can sleep when idle and wake on the button or a voice (`standbyPolicy`, `enterStandby`, `onWake`), and report battery and charging.
@@ -18,7 +18,7 @@ Version 0.8.0. It passes its tests in Brilliant's Halo emulator, and has held co
 iOS 17 or newer, Xcode 16 or newer.
 
 ```swift
-.package(url: "https://github.com/justintormey/BrilliantKit", from: "0.8.0")
+.package(url: "https://github.com/justintormey/BrilliantKit", from: "0.8.1")
 ```
 
 Your app's Info.plist needs `NSBluetoothAlwaysUsageDescription` and `NSMicrophoneUsageDescription`; iOS stops the app without them. To keep working with the phone locked, add the background modes `audio` and `bluetooth-central`.

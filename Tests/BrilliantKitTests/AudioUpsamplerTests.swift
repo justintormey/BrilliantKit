@@ -91,4 +91,10 @@ final class AudioUpsamplerTests: XCTestCase {
         let s = decodePCM(AudioUpsampler.downsample24kTo16k(makePCM([Int16](repeating: 0, count: 60))))
         XCTAssertTrue(s.allSatisfy { $0 == 0 })
     }
+
+    func testUpsample16kTo24kIsThreeHalvesAndInterpolates() {
+        XCTAssertEqual(AudioUpsampler.upsample16kTo24k([]), Data())
+        let out = decodePCM(AudioUpsampler.upsample16kTo24k([0, 300, 600, 900]))
+        XCTAssertEqual(out, [0, 200, 400, 600, 800, 900])
+    }
 }

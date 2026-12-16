@@ -63,8 +63,9 @@ public final class HaloSpeaker {
     var queuedFrames: Int { pacer.queuedFrames }
     /// The last frame of speech has played (estimated).
     public var onDrained: (() -> Void)?
-    /// The link stopped taking sound, or the glasses could not start their speaker.
-    /// Play the rest on the iPhone.
+    /// The link stopped taking sound or dropped, or the glasses' speaker failed or
+    /// stopped, while a reply played. Play the rest on the iPhone: what was still
+    /// queued here waits in `takeUnplayed()`.
     public var onFailed: ((String) -> Void)?
 
     private let transport: GlassesTransport
@@ -84,10 +85,26 @@ public final class HaloSpeaker {
     private var failedText: String?
     /// Counts paced writes, so `yieldSlot` can tell when one has gone out.
     private var writesOut = 0
+    /// Changes whenever the stream stops here, so an `arm` still under way can tell.
+    private var streamID = 0
+    private var arming = false
+    /// What the glasses answer with 0x0F, in the order they were asked.
+    private enum Answer { case flush, stats }
+    private var answersOwed: [Answer] = []
+    /// Speech that was queued here when the stream failed: LC3 frames, then 16 kHz samples.
+    private var unplayed: (frames: [[UInt8]], samples: [Int16]) = ([], [])
+    /// When reply audio last came in.
+    private var lastPlay: ContinuousClock.Instant?
 
     /// How long `arm` waits for the glasses to report a failed start. Tests shorten it.
     var armSettle: Duration = .milliseconds(300)
     var flushHoldLimit: Duration = .milliseconds(300)
+    /// No reply audio for this long after the queue ran dry: the reply has ended.
+    /// Less than `SpeakerPacer.deviceLatency`, so the padded part frame is queued
+    /// before the end of the speech is reported.
+    static let endOfReplyGap: Duration = .milliseconds(150)
+    /// Samples short of a whole frame, waiting for more.
+    var carriedSamples: Int { carry.count }
 
     init(transport: GlassesTransport) {
         self.transport = transport
@@ -97,33 +114,37 @@ public final class HaloSpeaker {
 
     /// Starts the glasses' speaker stream, then writes 200 ms of silence so the
     /// first reply does not start on an empty ring.
+    /// Armed only once all that is done: reply audio meanwhile is not taken (it
+    /// plays on the iPhone), so it cannot mix with the silence.
     func arm(_ settings: Settings) async throws {
         let budget = settings.budget == 0 ? 0 : max(10, min(100, settings.budget))
+        stopLocally()
+        unplayed = ([], [])
         failedText = nil
-        pacer.clear()
-        pacer.holdUntilAck = false
-        newStream()
+        let id = streamID
+        arming = true
+        defer { if streamID == id { arming = false } }
         try await sendControl(Data([
             1, UInt8(max(0, min(100, settings.volume))), UInt8(max(0, min(12, settings.gain))), UInt8(budget)
         ]))
-        isArmed = true
         // Straight to the link, not through the pacer, whose prebuffer would hold them back.
         let silence = Data(Array(repeating: LC3Encoder.silenceFrame, count: 4).joined())
         for _ in 0..<5 {
-            try await waitForRoom()
+            try await waitForRoom(stream: id)
             transport.writeSpeakerNow(silence)
         }
         try await Task.sleep(for: armSettle)
-        if let failedText {
-            isArmed = false
-            throw BrilliantError.speakerFailed(failedText)
-        }
+        if let failedText { throw BrilliantError.speakerFailed(failedText) }
+        // Dropped, disarmed or armed again meanwhile.
+        guard streamID == id else { throw BrilliantError.notConnected }
+        isArmed = true
         log("Speaker on")
     }
 
     /// Stops the stream on the glasses.
     func disarm() async {
-        let wasArmed = isArmed
+        let wasArmed = isArmed || arming
+        arming = false
         stopLocally()
         if wasArmed {
             try? await sendControl(Data([0]))
@@ -131,13 +152,37 @@ public final class HaloSpeaker {
         }
     }
 
-    /// The link dropped: the glasses' program and ring are gone, so nothing is written.
+    /// The link dropped, the glasses went to standby or their program started
+    /// again: their stream is gone, so nothing is written. A reply cut short goes
+    /// to `onFailed`, with what was left of it in `takeUnplayed()`.
     func linkDropped() {
-        stopLocally()
+        arming = false
+        let cutShort = isArmed && (wasSpeaking || isSpeaking)
+        stopLocally(keepingUnplayed: cutShort)
+        if cutShort { onFailed?("The glasses' speaker stream ended.") }
     }
 
-    private func stopLocally() {
+    /// The speech that was still queued when the stream failed or dropped, as 24 kHz
+    /// mono 16-bit PCM, ready for the iPhone. Emptied by reading, and by `arm`.
+    public func takeUnplayed() -> Data {
+        defer { unplayed = ([], []) }
+        guard !unplayed.frames.isEmpty || !unplayed.samples.isEmpty,
+              let decoder = try? LC3Decoder() else { return Data() }
+        var samples: [Int16] = []
+        samples.reserveCapacity(unplayed.frames.count * 160 + unplayed.samples.count)
+        for frame in unplayed.frames {
+            if let pcm = try? decoder.decode(frame) { samples += pcm }
+        }
+        samples += unplayed.samples
+        return AudioUpsampler.upsample16kTo24k(samples)
+    }
+
+    private func stopLocally(keepingUnplayed: Bool = false) {
+        if keepingUnplayed { unplayed = (pacer.queuedSpeech(), carry) }
+        streamID &+= 1
         isArmed = false
+        answersOwed = []
+        lastPlay = nil
         pacer.clear()
         pacer.holdUntilAck = false
         holdRelease?.cancel()
@@ -156,8 +201,9 @@ public final class HaloSpeaker {
         encoder = try? LC3Encoder()
     }
 
-    private func waitForRoom() async throws {
+    private func waitForRoom(stream id: Int) async throws {
         for _ in 0..<200 {
+            guard streamID == id else { throw BrilliantError.notConnected }
             if transport.canWriteSpeaker { return }
             try await Task.sleep(for: .milliseconds(5))
         }
@@ -176,6 +222,7 @@ public final class HaloSpeaker {
             pacer.enqueue(Array(repeating: LC3Encoder.silenceFrame, count: 20), kind: .silence, now: .now)
         }
         carry += samples
+        lastPlay = .now
         pacer.enqueue(encodeWholeFrames(), kind: .speech, now: .now)
         startTimer()
     }
@@ -220,21 +267,28 @@ public final class HaloSpeaker {
         pacer.holdUntilAck = true
         newStream()
         wasSpeaking = false
+        lastPlay = nil
         holdRelease?.cancel()
         let limit = flushHoldLimit
         holdRelease = Task { [weak self] in
             try? await Task.sleep(for: limit)
-            guard !Task.isCancelled else { return }
-            self?.releaseHold()
+            guard !Task.isCancelled, let self else { return }
+            // An answer that never came is not waited for again.
+            answersOwed.removeAll { $0 == .flush }
+            releaseHold()
         }
         return true
     }
 
     private func sendFlush() async {
+        let stream = streamID
+        answersOwed.append(.flush)   // before sending: the answer can come back first
         do {
             try await sendControl(Data([2]))
         } catch {
-            releaseHold()
+            guard streamID == stream else { return }
+            if let index = answersOwed.lastIndex(of: .flush) { answersOwed.remove(at: index) }
+            if !answersOwed.contains(.flush) { releaseHold() }
         }
     }
 
@@ -252,10 +306,15 @@ public final class HaloSpeaker {
         // Waiting before asking, so an answer that comes back quickly is not missed.
         return try await withCheckedThrowingContinuation { continuation in
             statsWaiters[id] = continuation
+            let stream = streamID
+            answersOwed.append(.stats)
             Task { [weak self] in
                 do {
                     try await self?.sendControl(Data([3]))
                 } catch {
+                    if let self, streamID == stream, let index = answersOwed.lastIndex(of: .stats) {
+                        answersOwed.remove(at: index)
+                    }
                     self?.statsWaiters.removeValue(forKey: id)?.resume(throwing: error)
                     return
                 }
@@ -304,9 +363,11 @@ public final class HaloSpeaker {
 
     // MARK: - From the glasses
 
-    /// Message 0x0F: the answer to a flush or a stats request.
+    /// Message 0x0F: the answer to a flush or a stats request. The hold after a
+    /// flush ends only with the answer to the latest flush.
     func received(stats payload: Data) {
-        releaseHold()
+        if !answersOwed.isEmpty { answersOwed.removeFirst() }
+        if !answersOwed.contains(.flush) { releaseHold() }
         guard let stats = HaloSpeakerStats(payload) else { return }
         let waiters = statsWaiters.values
         statsWaiters = [:]
@@ -318,7 +379,7 @@ public final class HaloSpeaker {
         failedText = text
         guard isArmed else { return }
         log("Speaker failed: \(text)")
-        stopLocally()
+        stopLocally(keepingUnplayed: true)
         onFailed?(text)
     }
 
@@ -340,6 +401,10 @@ public final class HaloSpeaker {
         return frames
     }
 
+    isolated deinit {
+        timer?.cancel()
+    }
+
     private func startTimer() {
         guard timer == nil else { return }
         let source = DispatchSource.makeTimerSource(queue: .main)
@@ -358,8 +423,11 @@ public final class HaloSpeaker {
 
     private func tick() {
         let now = ContinuousClock.now
-        // The last part frame of a reply goes out padded once the queue runs dry.
-        if pacer.queuedFrames == 0, !carry.isEmpty, !pacer.holdUntilAck {
+        // The last part frame of a reply goes out padded once the queue has run dry
+        // and no more audio has come for a while: a late chunk mid-reply carries on
+        // from the part frame instead of after a few milliseconds of padding.
+        if pacer.queuedFrames == 0, !carry.isEmpty, !pacer.holdUntilAck,
+           lastPlay.map({ now - $0 >= Self.endOfReplyGap }) ?? true {
             carry += Array(repeating: 0, count: 160 - carry.count % 160)
             pacer.enqueue(encodeWholeFrames(), kind: .speech, now: now)
         }
@@ -369,7 +437,7 @@ public final class HaloSpeaker {
         }
         if pacer.linkLost {
             log("Speaker: the link stopped taking sound")
-            stopLocally()
+            stopLocally(keepingUnplayed: true)
             onFailed?("The glasses stopped taking sound.")
             return
         }

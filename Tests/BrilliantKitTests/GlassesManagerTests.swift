@@ -664,6 +664,108 @@ final class GlassesManagerTests: XCTestCase {
         XCTAssertEqual(fake.messages.count, count)
     }
 
+    func testALinkDropMidReplyHandsTheRestToThePhone() async throws {
+        let manager = try await armed()
+        var failure: String?
+        manager.speaker.onFailed = { failure = $0 }
+        manager.speaker.play(reply(seconds: 3))
+        await until { self.fake.speakerWritten.count > 10 }
+        fake.drop()
+        XCTAssertNotNil(failure, "nobody heard that the reply was cut short")
+        let rest = manager.speaker.takeUnplayed()
+        // Nearly all of the 3 s (24 kHz, 2 bytes a sample) was still queued.
+        XCTAssertGreaterThan(rest.count, 2 * 48_000)
+        XCTAssertLessThanOrEqual(rest.count, 3 * 48_000 + 1_000)
+        XCTAssertEqual(manager.speaker.takeUnplayed(), Data())
+
+        // Not speaking: a drop says nothing.
+        failure = nil
+        fake.ready = [0x01, 0x0a, 2, 0x00] + Array("0.8.33".utf8)
+        await until { manager.connectionState == .ready }
+        try await manager.speaker.arm(.init())
+        fake.drop()
+        XCTAssertNil(failure)
+    }
+
+    func testAProgramRestartClosesTheSpeaker() async throws {
+        let manager = try await armed()
+        fake.reply([1, 0x0e, 3] + Array("boom".utf8))
+        XCTAssertFalse(manager.speaker.isArmed, "reply audio would go into a stream that is gone")
+        await until { manager.connectionState == .ready }
+        try await manager.speaker.arm(.init())
+        fake.reply(fake.ready)   // a READY with no restart notice
+        XCTAssertFalse(manager.speaker.isArmed)
+    }
+
+    func testTheFlushHoldWaitsForTheLatestFlushAnswer() async throws {
+        let manager = try await armed()
+        manager.speaker.flushHoldLimit = .seconds(2)
+        manager.speaker.play(reply(seconds: 2))
+        await until { self.fake.speakerWritten.count > 10 }
+        let flushes = fake.count(of: 0x31)
+        manager.speaker.interrupt()
+        manager.speaker.interrupt()
+        await until { self.fake.count(of: 0x31) == flushes + 2 }
+        let before = fake.speakerWritten.count
+        manager.speaker.playCue(.listening)
+        fake.reply(statsReply)   // the first flush's answer
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertEqual(fake.speakerWritten.count, before, "sound went out before the second flush was answered")
+        fake.reply(statsReply)
+        await until { self.fake.speakerWritten.count > before }
+    }
+
+    func testArmTakesNoReplyAudioUntilItIsDone() async throws {
+        fake.inRange = [a]
+        let manager = manager()
+        manager.speaker.armSettle = .milliseconds(300)
+        await manager.connectAndPrepare()
+        let arming = Task { try await manager.speaker.arm(.init()) }
+        await until { self.fake.speakerWritten.count == 5 }
+        XCTAssertFalse(manager.speaker.isArmed)
+        manager.speaker.play(reply(seconds: 1))   // goes to the iPhone instead
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(fake.speakerWritten.count, 5, "reply audio mixed with arm's silence")
+        try await arming.value
+        XCTAssertTrue(manager.speaker.isArmed)
+
+        // A drop while it settles: it throws rather than reporting the speaker on.
+        await manager.speaker.disarm()
+        let again = Task { try await manager.speaker.arm(.init()) }
+        await until { self.fake.speakerWritten.count == 10 }
+        fake.drop()
+        do {
+            try await again.value
+            XCTFail("arm finished though the link dropped")
+        } catch BrilliantError.notConnected {}
+        XCTAssertFalse(manager.speaker.isArmed)
+    }
+
+    func testAPartFrameWaitsForTheEndOfTheReply() async throws {
+        let manager = try await armed()
+        fake.speakerWritten = []
+        // Gemini slower than real time: the queue here runs dry between chunks,
+        // and every chunk leaves part of a frame over.
+        var samples = 0
+        let first = reply(seconds: 0.6), later = reply(seconds: 0.0137)
+        manager.speaker.play(first)
+        samples += first.count / 2
+        for _ in 0..<40 {
+            try await Task.sleep(for: .milliseconds(30))
+            manager.speaker.play(later)
+            samples += later.count / 2
+        }
+        await until { manager.speaker.carriedSamples == 0 && manager.speaker.queuedFrames == 0 }
+        let silence = Data(LC3Encoder.silenceFrame)
+        let speech = fake.speakerWritten.flatMap { write in
+            stride(from: 0, to: write.count, by: 40).map { write.subdata(in: write.startIndex + $0..<write.startIndex + $0 + 40) }
+        }.filter { $0 != silence }.count
+        // 16 kHz is two thirds of 24 kHz; one padded frame at the very end.
+        let whole = Int((Double(samples) * 2 / 3 / 160).rounded(.up))
+        XCTAssertLessThanOrEqual(speech, whole + 1, "part frames were padded mid-reply")
+        XCTAssertGreaterThanOrEqual(speech, whole - 2)
+    }
+
     // MARK: Writes while the speaker plays
 
     /// When the photo request reached the glasses, and whether speech was playing then.
@@ -812,6 +914,18 @@ final class GlassesManagerTests: XCTestCase {
         fake.drop()
         XCTAssertNil(manager.isCharging)
         XCTAssertNil(manager.batteryLevel)
+    }
+
+    func testNoChargingStateFromFirmwareThatCannotTell() async {
+        fake.inRange = [a]
+        fake.ready = [0x01, 0x0a, 2, 0x1F] + Array("0.8.34".utf8)   // no charging report
+        let manager = manager()
+        await manager.connectAndPrepare()
+        fake.reply([1, 0x0c, 55, 0])
+        XCTAssertEqual(manager.batteryLevel, 55)
+        XCTAssertNil(manager.isCharging)
+        fake.reply([1, 0x10, 0])   // standby entered
+        XCTAssertNil(manager.isCharging)
     }
 
     func testNoPolicyMessageUnlessAskedFor() async {

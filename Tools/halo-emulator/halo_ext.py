@@ -54,11 +54,14 @@ class ExtMicrophoneStub(MicrophoneStub):
         super().__init__()
         self._lc3_frame_bytes = 0
         self.starts = 0
+        self.started_with: dict = {}
         self.aad_threshold, self.aad_silent_period = 90, 1000
 
     def start(self, cfg: Any = None) -> None:
         super().start(cfg)
         self.starts += 1
+        # What start{} itself asked for, before any separate aec() or voice() call.
+        self.started_with = {"aec": self._aec, "voice": self._voice}
         self._events.append("mic_start")
         if self._use_lc3:
             duration = opt_integer(cfg["duration"], 1000)

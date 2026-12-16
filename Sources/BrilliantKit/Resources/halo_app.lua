@@ -439,8 +439,10 @@ local function standby(sound_wake, listen_on_wake)
             outbox = {}
             local t0 = now()
             if not try(frame.standby, HEARTBEAT) then -- a break raises from here, through try
-                -- It did not sleep, so wakeup_source() is stale and the loop would spin: stay awake.
+                -- It did not sleep, so wakeup_source() is stale and the loop would spin: stay awake,
+                -- and tell the phone, which was told it sleeps, as if the phone had woken it.
                 disarm_aad()
+                if frame.bluetooth.is_connected() then send(string.char(KEEPALIVE, 4), 1) end
                 last_activity = now()
                 return
             end
@@ -463,6 +465,9 @@ local function standby(sound_wake, listen_on_wake)
             outbox = {} -- presses queued while asleep, the waking one among them
             if code == 2 then ignore_presses_until = now() + 0.5 end
             send(string.char(KEEPALIVE, code), 1)
+            if code == 2 and not frame.bluetooth.is_connected() then
+                local_message('NO PHONE', 'CONNECTED') -- the press woke it, so it is not queued
+            end
             if listen_on_wake and (code == 1 or code == 2) and frame.bluetooth.is_connected() then
                 -- Never quiet: the tone tells the wearer the microphone is on.
                 start_mic(mic_wanted.rate, mic_wanted.codec, mic_wanted.flags & 3, 0.25)
@@ -542,11 +547,12 @@ local function handle(kind, payload)
         local flags = payload:byte(1) or 0
         mic_wanted = { rate = payload:byte(2) == 8 and 8000 or 16000, codec = payload:byte(3) or 0,
                        flags = payload:byte(4) or 0 }
-        sound_wake_wanted = flags & 1 == 1
         if flags & 4 == 4 then
+            -- An asked-for standby leaves the idle policy's wake settings alone.
             standby(flags & 1 == 1, flags & 2 == 2)
         else
             idle_after = payload:byte(5) or 0
+            sound_wake_wanted = flags & 1 == 1
             listen_on_wake_wanted = flags & 2 == 2
         end
     end

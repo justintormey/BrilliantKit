@@ -2,6 +2,22 @@
 
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [0.8.1] - 2026-12-16
+
+Fixes from a review of 0.8.0. Still tested in Brilliant's emulator only.
+
+- Fix: an `enterStandby(soundWake:)` call no longer changes the idle policy's sound wake for every later idle standby.
+- Fix: if the glasses cannot enter standby, they tell the phone they are awake (keepalive, wake code 4), so the lens is redrawn and writes do not wait for a wake that never comes.
+- Fix: in the standby the glasses enter 10 seconds after the phone goes, a press shows NO PHONE CONNECTED again.
+- Fix: a reply cut short by a link drop, standby, a program restart or a speaker failure plays the rest of what was queued on the iPhone (`HaloSpeaker.takeUnplayed()`), and `VoiceSession` no longer stays "speaking" afterwards, which kept the conversation and microphone open.
+- Fix: a glasses program restart, or a new READY, closes `HaloSpeaker`, so reply audio falls back to the iPhone instead of going into a stream that is gone.
+- Fix: after two quick flushes (Hush, then Gemini's interruption), new reply audio waits for the answer to the latest flush, so the start of the next reply is not flushed away.
+- Fix: `HaloSpeaker` is armed only after its lead-in silence and settle time; reply audio meanwhile plays on the iPhone instead of mixing with the silence, and a link drop while arming throws instead of reporting the speaker on.
+- Fix: a reply's last part frame is padded only at the end of the reply, not whenever Gemini is late mid-reply.
+- Fix: a link whose writes are too short for one LC3 frame counts as busy and fails over instead of keeping the speaker timer running for ever; the timer is cancelled when `HaloSpeaker` goes away.
+- Fix: `isCharging` stays nil on firmware that cannot report charging.
+- Docs: `HaloWakeSource.tap` and `.charger` are never sent by the kit's program (a charger wake reports `.bluetooth`).
+
 ## [0.8.0] - 2026-12-16
 
 Halo speaker, compressed microphone and standby. Tested in Brilliant's emulator only; not yet run on real glasses.

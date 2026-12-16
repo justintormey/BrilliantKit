@@ -270,6 +270,7 @@ def test_lc3_mic_sends_whole_frames_in_order(halo):
     mic = halo.emu._microphone
     assert until(lambda: mic._streaming)
     assert mic._use_lc3 and mic._aec and mic._voice
+    assert mic.started_with == {"aec": True, "voice": True}  # start{} asks, not only the aec() after it
     assert mic._lc3_frame_bytes == 40
     assert 7 in halo.emu._sound.tones
     sound = bytes((i * 37 + 11) % 256 for i in range(10 * 40 + 17))
@@ -790,6 +791,29 @@ def test_idle_policy_standby_after_idle_not_while_busy(halo):
     assert entered() == count and not halo.emu.in_standby
 
 
+@pytest.mark.parametrize("policy_sound", [True, False])
+def test_asked_for_standby_leaves_the_policy_sound_wake_alone(halo, policy_sound):
+    halo.send(idle_policy(1, sound=policy_sound))
+    halo.send(standby_now(sound=not policy_sound, listen=False))  # the opposite, once
+    assert asleep(halo)
+    halo.send(message(WAKE))
+    assert until(lambda: keepalives(halo, 4))
+    assert until(lambda: len(halo.sent(STANDBY_ENTERED)) == 2, 4)  # now the idle policy's standby
+    assert asleep(halo)
+    time.sleep(0.8)  # past the settle sleeps
+    assert aad_armed(halo) == policy_sound
+
+
+def test_no_standby_while_a_photo_runs(tmp_path):
+    # The picture never develops, so the photo runs until it gives up after 10 s.
+    h = Halo(tmp_path, globals_lua="frame.camera.image_ready = function() return false end")
+    h.send(idle_policy(1))
+    h.send(message(TAKE_PHOTO, b"\x02"))
+    time.sleep(2.5)
+    assert not h.sent(STANDBY_ENTERED) and not h.emu.in_standby
+    finish(h)
+
+
 def test_standby_failure_stays_awake(tmp_path):
     # wakeup_source() still says 'timeout' from before, as it would on the glasses.
     h = Halo(tmp_path, globals_lua="frame.standby = function() print('standby tried') error('failed to enter standby') end",
@@ -800,6 +824,7 @@ def test_standby_failure_stays_awake(tmp_path):
     assert h.printed.count("standby tried") == 1  # no loop: it stays awake
     assert len(h.sent(STANDBY_ENTERED)) == 1
     assert not aad_armed(h)
+    assert keepalives(h, 4)  # the phone, told it sleeps, hears it is awake
     h.emu.inject_button_single()
     assert until(lambda: h.sent(BUTTON))  # still answering
     finish(h)
@@ -907,6 +932,17 @@ def test_phone_gone_goes_to_standby_after_10s(tmp_path):
     h.emu.set_bluetooth_connected(True)  # the phone comes back: that wakes it
     assert until(lambda: keepalives(h, 4))
     assert not h.emu.in_standby
+    finish(h)
+
+
+def test_press_with_no_phone_says_so_after_phone_gone_standby(tmp_path):
+    h = Halo(tmp_path, globals_lua="HALO_PHONE_GONE = 0.5")
+    h.emu.set_bluetooth_connected(False)
+    assert asleep(h, 3)
+    assert not h.lit()
+    h.emu.inject_button_single()
+    assert until(lambda: not h.emu.in_standby)
+    assert until(h.lit)  # NO PHONE CONNECTED, as when awake
     finish(h)
 
 
