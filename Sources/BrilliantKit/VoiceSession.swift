@@ -20,6 +20,9 @@ public struct VoiceSessionConfig {
     public var searchesWeb: Bool
     /// When false, replies are text only.
     public var speaksReplies: Bool
+    /// Where spoken replies play. `.automatic` uses the glasses' own speaker when
+    /// they have one with echo cancelling, so the user can talk over a reply.
+    public var replyOutput: ReplyOutput
     /// The conversation ends by itself after this much quiet.
     public var silenceLimit: TimeInterval
 
@@ -32,6 +35,7 @@ public struct VoiceSessionConfig {
         functionDeclarations: [[String: Any]] = [],
         searchesWeb: Bool = false,
         speaksReplies: Bool = true,
+        replyOutput: ReplyOutput = .automatic,
         silenceLimit: TimeInterval = 60
     ) {
         self.apiKey = apiKey
@@ -42,6 +46,7 @@ public struct VoiceSessionConfig {
         self.functionDeclarations = functionDeclarations
         self.searchesWeb = searchesWeb
         self.speaksReplies = speaksReplies
+        self.replyOutput = replyOutput
         self.silenceLimit = silenceLimit
     }
 }
@@ -71,6 +76,8 @@ public final class VoiceSession {
     public private(set) var isSpeaking = false
     public private(set) var isTakingPhoto = false
     public private(set) var usesGlasses = false
+    /// Replies play through the glasses' speaker, not the iPhone.
+    public var playsRepliesOnGlasses: Bool { replyRoute == .glasses }
     /// A plain message about something going wrong right now.
     public private(set) var notice: String?
 
@@ -99,6 +106,7 @@ public final class VoiceSession {
     private var sessionID = 0
 
     private var heldSound: Task<Void, Never>?
+    private var replyRoute: ReplyRoute = .phone
     private var microphoneRate = 16000
     private var unsentAudio = Data()
     private let unsentLimit = 16000 * 2 * 15   // 15 seconds
@@ -181,16 +189,25 @@ public final class VoiceSession {
 
         glasses = config.glasses?.connectionState == .ready ? config.glasses : nil
         usesGlasses = glasses != nil
+        replyRoute = glasses.map { route(for: $0, config) } ?? .phone
         watchNetwork()
 
         do {
             if let glasses {
+                // The microphone first, so nothing said while the speaker opens is lost.
                 try await startGlassesMicrophone(glasses)
                 guard isActive, sessionID == id else { return }
                 startLoop()
                 // Without sound the reply is still on the lens, so carry on.
                 if config.speaksReplies {
-                    do { try audio.start(microphone: false) } catch { log("No sound: \(error.localizedDescription)") }
+                    // Also with the glasses' speaker: the iPhone is the fallback, and a
+                    // running engine keeps the app going while the phone is locked.
+                    do {
+                        try audio.start(microphone: false, keepAlive: replyRoute == .glasses)
+                    } catch {
+                        log("No sound: \(error.localizedDescription)")
+                    }
+                    await openGlassesSpeaker(glasses)
                 }
             } else {
                 guard await requestMicrophonePermission() else { throw VoiceSessionError.microphonePermissionDenied }
@@ -243,6 +260,10 @@ public final class VoiceSession {
         self.glasses = nil
         glasses?.onAudioData = nil
         glasses?.onMicrophoneLost = nil
+        glasses?.speaker.onDrained = nil
+        glasses?.speaker.onFailed = nil
+        glasses?.haloMicrophoneQuiet = false
+        replyRoute = .phone
         usesGlasses = false
         config = nil
         notice = nil
@@ -250,6 +271,7 @@ public final class VoiceSession {
         // The microphone goes off before anything that could take time.
         if let glasses, glasses.connectionState == .ready {
             try? await glasses.setMicrophoneEnabled(false)
+            await glasses.speaker.disarm()
             if case .failed(let text) = reason {
                 // The phone has the whole story; the lens has room for one sentence.
                 let short = text.components(separatedBy: ". ")[0]
@@ -312,6 +334,9 @@ public final class VoiceSession {
         let cancelsEcho = glasses.capabilities.contains(.echoCancelling)
         glasses.haloMicrophoneCodec = cancelsEcho ? .lc3 : .pcm
         glasses.haloMicrophoneEchoCancelling = cancelsEcho
+        // The glasses' start tone cannot play once their speaker stream is open, so
+        // the phone plays its own cue through that stream instead.
+        glasses.haloMicrophoneQuiet = replyRoute == .glasses
         microphoneRate = glasses.microphoneRate
         glasses.onAudioData = { [weak self] data in
             guard let self else { return }
@@ -330,7 +355,8 @@ public final class VoiceSession {
     private func heard(_ pcm: Data) {
         guard isActive, isListening else { return }
         // The glasses would hear the reply from the iPhone's speaker and answer it.
-        if isSpeaking, audio.isLoud, !audio.cancelsEcho { return }
+        // Their own speaker is cancelled by the glasses, so the user can talk over it.
+        if isSpeaking, replyRoute == .phone, audio.isLoud, !audio.cancelsEcho { return }
         guard isConnected else {
             unsentAudio.append(pcm)
             if unsentAudio.count > unsentLimit {
@@ -386,9 +412,15 @@ public final class VoiceSession {
     private func playReply() {
         replyIsArriving = true
         while let chunk = gemini.getResponseAudioChunk() {
-            guard !isHushed, config?.speaksReplies == true, audio.isRunning else { continue }
-            audio.play(chunk)
-            isSpeaking = audio.isPlaying
+            guard !isHushed, config?.speaksReplies == true else { continue }
+            if replyRoute == .glasses, let glasses, glasses.speaker.isArmed {
+                glasses.speaker.play(chunk)
+                isSpeaking = glasses.speaker.isSpeaking
+            } else if audio.isRunning {
+                // Also while the glasses are away or their speaker is opening again.
+                audio.play(chunk)
+                isSpeaking = audio.isPlaying
+            }
         }
         lastActivity = Date()
     }
@@ -398,8 +430,58 @@ public final class VoiceSession {
         isHushed = replyIsArriving
         gemini.stopResponseAudio()
         audio.stopPlaying()
+        glasses?.speaker.interrupt()
         isSpeaking = false
         pager.clear()
+    }
+
+    // MARK: - The glasses' speaker
+
+    private func route(for glasses: BrilliantManager, _ config: VoiceSessionConfig) -> ReplyRoute {
+        ReplyRoute.resolve(
+            output: config.replyOutput, speaksReplies: config.speaksReplies,
+            hasSpeaker: glasses.hasSpeaker, caps: glasses.capabilities
+        )
+    }
+
+    /// Opens the glasses' speaker stream and plays the listening cue through it.
+    /// When it cannot open, replies and the cue go to the iPhone.
+    private func openGlassesSpeaker(_ glasses: BrilliantManager) async {
+        guard replyRoute == .glasses else { return }
+        let id = sessionID
+        glasses.speaker.onDrained = { [weak self] in self?.speakerDrained() }
+        glasses.speaker.onFailed = { [weak self] in self?.speakerFailed($0) }
+        do {
+            try await glasses.speaker.arm(.init())
+        } catch {
+            guard isActive, sessionID == id else { return }
+            speakerFailed(error.localizedDescription)
+        }
+        guard isActive, sessionID == id else {
+            // Ended while it opened: end() may already have closed it.
+            if glasses.connectionState == .ready, glasses.speaker.isArmed { await glasses.speaker.disarm() }
+            return
+        }
+        guard !isMuted else { return }
+        if replyRoute == .glasses {
+            glasses.speaker.playCue(.listening)
+        } else if audio.isRunning {
+            audio.tone()   // The glasses were asked not to play their own.
+        }
+    }
+
+    private func speakerDrained() {
+        guard isActive, replyRoute == .glasses else { return }
+        isSpeaking = false
+        lastActivity = Date()
+    }
+
+    /// The glasses' speaker failed or the link stopped taking sound: the iPhone takes over.
+    private func speakerFailed(_ reason: String) {
+        guard isActive, replyRoute == .glasses else { return }
+        log("Glasses speaker: \(reason) Replies play on the iPhone.")
+        replyRoute = .phone
+        isSpeaking = audio.isPlaying
     }
 
     // MARK: - Tools
@@ -430,7 +512,8 @@ public final class VoiceSession {
         let result: [String: Any]
         var photo: Data?
         do {
-            photo = try await photograph()
+            // Waits for a pause in the reply, so the picture is taken between words.
+            photo = try await photograph(waitForSpeechGap: true)
             guard sessionID == id else { return }
             result = ["status": "Here is the photo. Answer from what it shows."]
         } catch {
@@ -459,13 +542,14 @@ public final class VoiceSession {
         }
     }
 
-    /// Two requests at once share one photo.
-    private func photograph() async throws -> Data {
+    /// Two requests at once share one photo. A double press does not wait for
+    /// a pause in the reply: it takes the picture straight away.
+    private func photograph(waitForSpeechGap: Bool = false) async throws -> Data {
         if let photoTask { return try await photoTask.value }
         guard let glasses else { throw BrilliantError.notConnected }
         let id = sessionID
         isTakingPhoto = true
-        let task = Task { try await glasses.takePhoto() }
+        let task = Task { try await glasses.takePhoto(waitForSpeechGap: waitForSpeechGap) }
         photoTask = task
         defer {
             if sessionID == id {
@@ -528,17 +612,22 @@ public final class VoiceSession {
             } else if now.timeIntervalSince(glassesLostAt!) > 30 {
                 await end(.failed("The glasses did not come back."))
             }
-        } else if glassesLostAt != nil {
+        } else if glassesLostAt != nil, let config {
             glassesLostAt = nil
             lensRows = nil
             lastActivity = now
+            // The glasses' program started again, so their speaker stream is gone:
+            // open a new one, or the rest of the conversation would play on the iPhone.
+            replyRoute = route(for: glasses, config)
             do {
                 try await startGlassesMicrophone(glasses)
                 notice = nil
             } catch {
                 log("Microphone did not restart: \(error.localizedDescription)")
                 glassesLostAt = now
+                return
             }
+            if config.speaksReplies { await openGlassesSpeaker(glasses) }
         }
     }
 

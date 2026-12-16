@@ -17,6 +17,8 @@
                                      every frame played ("received", base64), the size of
                                      every write ("writes") and the firmware "stats"
       {"speaker_reset": true}        forget the played frames and write sizes
+      {"events": true}               reply: microphone and speaker starts and stops,
+                                     in order ("mic_start", "speaker_stop", ...)
 
 It copies the firmware's command line: one write is one line, split again on
 any newline inside it, and 0x03 interrupts. Messages of kind 1 are writes to the
@@ -112,6 +114,8 @@ class Glasses:
             self.emu.fail_display_wake(int(command["display_wake_fail"]))
         if "drop" in command and self.client:
             self.client.shutdown(socket.SHUT_RDWR)
+        if "events" in command:
+            return {"events": list(self.emu.events)}
         if "speaker_reset" in command:
             self.emu._speaker.reset_capture()
         if "speaker" in command:

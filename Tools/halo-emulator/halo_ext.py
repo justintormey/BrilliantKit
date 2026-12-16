@@ -7,6 +7,9 @@ detail these tests need. Used by bridge.py and test_halo_app.py.
 - Sound: records the seed of every tone that played.
 - Display: `fail_display_wake(n)` makes the next n `power_save(false)` calls
   raise, as a panel that is slow to come back after standby can.
+- Events: `events` lists microphone and speaker starts and stops in order
+  ("mic_start", "mic_stop", "speaker_start", "speaker_stop"), so tests can
+  check which came first and spot a flush (a speaker stop then start).
 - Speaker: `speaker_ble(data)` is a write to the audio characteristic. Like
   firmware ble_lua.c, bytes go into an 8192-byte ring (kept even before
   start()); a write that does not fit is refused whole. While an LC3 stream
@@ -31,7 +34,8 @@ SPEAKER_RING = 8192  # bytes, CONFIG_HALO_SPEAKER_BLE_RING_SIZE
 
 
 class ExtMicrophoneStub(MicrophoneStub):
-    def __init__(self) -> None:
+    def __init__(self, events: list[str]) -> None:
+        self._events = events
         super().__init__()
         self._lc3_frame_bytes = 0
         self.starts = 0
@@ -39,12 +43,18 @@ class ExtMicrophoneStub(MicrophoneStub):
     def start(self, cfg: Any = None) -> None:
         super().start(cfg)
         self.starts += 1
+        self._events.append("mic_start")
         if self._use_lc3:
             duration = opt_integer(cfg["duration"], 1000)
             bitrate = opt_integer(cfg["bitrate"], 16000)
             self._lc3_frame_bytes = bitrate * duration // 800000
         else:
             self._lc3_frame_bytes = 0
+
+    def stop(self) -> None:
+        if self._streaming:
+            self._events.append("mic_stop")
+        super().stop()
 
     def state(self) -> dict:
         return {"encoder": "lc3" if self._use_lc3 else "pcm", "aec": self._aec,
@@ -79,7 +89,8 @@ class ExtDisplayBuffer(DisplayBuffer):
 
 
 class ExtSpeakerStub(SpeakerStub):
-    def __init__(self) -> None:
+    def __init__(self, events: list[str]) -> None:
+        self._events = events
         super().__init__()
         self._lock = threading.Lock()
         self._ring = bytearray()
@@ -105,6 +116,7 @@ class ExtSpeakerStub(SpeakerStub):
 
     def start(self, cfg: Any = None) -> None:
         super().start(cfg)
+        self._events.append("speaker_start")
         self.config = {key: cfg[key] for key in
                        ("encoder", "sample_rate", "channels", "duration", "bitrate", "volume", "gain", "budget")}
         if self._use_lc3:
@@ -140,6 +152,7 @@ class ExtSpeakerStub(SpeakerStub):
                 self._stats["ble_flushed_bytes"] += len(self._ring)
                 self._ring.clear()
                 self._stats["ring_bytes"] = 0
+                self._events.append("speaker_stop")
             super().stop()
 
     def drop_link(self) -> None:
@@ -163,10 +176,11 @@ class ExtHaloEmulator(HaloEmulator):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         # Swapped before the Lua runtime is built, so frame.* binds to these.
-        self._microphone = ExtMicrophoneStub()
+        self.events: list[str] = []
+        self._microphone = ExtMicrophoneStub(self.events)
         self._sound = ExtSoundStub(self._stop_event)
         self._display = ExtDisplayBuffer()
-        self._speaker = ExtSpeakerStub()
+        self._speaker = ExtSpeakerStub(self.events)
 
     def speaker_ble(self, data: bytes) -> None:
         """A write to the audio characteristic (7a230005)."""

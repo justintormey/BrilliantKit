@@ -18,6 +18,10 @@ final class SessionAudio {
     private var player = AVAudioPlayerNode()
     private let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 24000, channels: 1, interleaved: false)!
     private var usesMicrophone = false
+    /// Plays silence on a loop, so the engine always renders and iOS keeps a
+    /// background app running while the replies play on the glasses.
+    private var keepsAlive = false
+    private var idle = AVAudioPlayerNode()
     private var hasTap = false
     private var queued = 0
     private var generation = 0
@@ -25,8 +29,10 @@ final class SessionAudio {
 
     /// With glasses the iPhone's microphone stays off. iOS also lets an app
     /// start playing from the background, but not start recording.
-    func start(microphone: Bool) throws {
+    /// - Parameter keepAlive: loop silence while nothing else plays.
+    func start(microphone: Bool, keepAlive: Bool = false) throws {
         usesMicrophone = microphone
+        keepsAlive = keepAlive
         let session = AVAudioSession.sharedInstance()
         if microphone {
             try session.setCategory(
@@ -40,6 +46,7 @@ final class SessionAudio {
         // New each time, because an engine that has used echo cancelling keeps its microphone.
         engine = AVAudioEngine()
         player = AVAudioPlayerNode()
+        idle = AVAudioPlayerNode()
         cancelsEcho = false
         if microphone {
             do {
@@ -52,6 +59,10 @@ final class SessionAudio {
         }
         engine.attach(player)
         engine.connect(player, to: engine.mainMixerNode, format: format)
+        if keepAlive {
+            engine.attach(idle)
+            engine.connect(idle, to: engine.mainMixerNode, format: format)
+        }
         observe()
         try run()
     }
@@ -71,6 +82,13 @@ final class SessionAudio {
         }
         try engine.start()
         player.play()
+        if keepsAlive, let silence = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 2400) {
+            silence.frameLength = 2400   // 100 ms
+            silence.floatChannelData.map { $0[0].update(repeating: 0, count: 2400) }
+            idle.stop()
+            idle.scheduleBuffer(silence, at: nil, options: .loops)
+            idle.play()
+        }
         isRunning = true
     }
 
@@ -117,6 +135,7 @@ final class SessionAudio {
             hasTap = false
         }
         stopPlaying()
+        idle.stop()
         engine.stop()
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }

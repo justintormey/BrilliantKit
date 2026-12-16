@@ -17,6 +17,8 @@ final class FakeTransport: GlassesTransport {
     /// Errors for the next writes, in order; nil lets that write through.
     /// A failed write is still recorded in `written`.
     var writeErrors: [Error?] = []
+    /// Called with every command write, before it is answered.
+    var onWrite: ((Data) -> Void)?
 
     func startDiscovery() { inRange.forEach { onEvent?(.discovered($0)) } }
     func stopDiscovery() {}
@@ -47,6 +49,7 @@ final class FakeTransport: GlassesTransport {
         guard linked else { throw BrilliantError.notConnected }
         XCTAssertLessThanOrEqual(data.count, maxWriteLength)
         written.append(data)
+        onWrite?(data)
         if !writeErrors.isEmpty, let error = writeErrors.removeFirst() { throw error }
         guard data[0] >= 0x20 else { return }
         let command = String(decoding: data, as: UTF8.self)
@@ -659,5 +662,104 @@ final class GlassesManagerTests: XCTestCase {
         let count = fake.messages.count
         try await Task.sleep(for: .milliseconds(100))
         XCTAssertEqual(fake.messages.count, count)
+    }
+
+    // MARK: Writes while the speaker plays
+
+    /// When the photo request reached the glasses, and whether speech was playing then.
+    private func photoTimes(_ manager: BrilliantManager) -> () -> (at: ContinuousClock.Instant, speaking: Bool)? {
+        var seen: (at: ContinuousClock.Instant, speaking: Bool)?
+        fake.onWrite = { data in
+            if data.count > 1, data[0] == 1, data[1] == 0x0d, seen == nil {
+                seen = (.now, manager.speaker.isSpeaking)
+            }
+        }
+        return { seen }
+    }
+
+    func testModelPhotoWaitsAtMost2_5sForSpeech() async throws {
+        let manager = try await armed()
+        let seen = photoTimes(manager)
+        manager.speaker.play(reply(seconds: 4))   // still speaking 2.5 s from now
+        let start = ContinuousClock.now
+        Task { _ = try? await manager.takePhoto(waitForSpeechGap: true) }
+        await until({ seen() != nil }, "no photo request")
+        let waited = try XCTUnwrap(seen()).at - start
+        XCTAssertGreaterThanOrEqual(waited, .milliseconds(2480))
+        XCTAssertLessThan(waited, .milliseconds(3000))
+        XCTAssertEqual(seen()?.speaking, true, "it gave up waiting while speech went on")
+    }
+
+    func testModelPhotoGoesJustAfterSpeechStops() async throws {
+        let manager = try await armed()
+        let seen = photoTimes(manager)
+        manager.speaker.play(reply(seconds: 0.5))
+        let start = ContinuousClock.now
+        var stopped: ContinuousClock.Instant?
+        Task { _ = try? await manager.takePhoto(waitForSpeechGap: true) }
+        while seen() == nil, ContinuousClock.now - start < .seconds(4) {
+            if stopped == nil, !manager.speaker.isSpeaking { stopped = .now }
+            try await Task.sleep(for: .milliseconds(2))
+        }
+        let photo = try XCTUnwrap(seen(), "no photo request")
+        let quiet = try XCTUnwrap(stopped)
+        XCTAssertFalse(photo.speaking)
+        XCTAssertLessThan(photo.at - start, .milliseconds(2000), "it waited the whole 2.5 s")
+        XCTAssertLessThan(photo.at - quiet, .milliseconds(80), "the photo should follow the pause")
+    }
+
+    func testUserPhotoDoesNotWaitForSpeech() async throws {
+        let manager = try await armed()
+        let seen = photoTimes(manager)
+        manager.speaker.play(reply(seconds: 4))
+        let start = ContinuousClock.now
+        Task { _ = try? await manager.takePhoto() }
+        await until({ seen() != nil }, "no photo request")
+        XCTAssertLessThan(try XCTUnwrap(seen()).at - start, .milliseconds(200))
+        XCTAssertEqual(seen()?.speaking, true)
+
+        // No speaker stream at all: no wait either.
+        await manager.speaker.disarm()
+        try await Task.sleep(for: .milliseconds(400))   // the first photo times out
+        let again = photoTimes(manager)
+        let second = ContinuousClock.now
+        Task { _ = try? await manager.takePhoto(waitForSpeechGap: true) }
+        await until({ again() != nil }, "no second photo request")
+        XCTAssertLessThan(try XCTUnwrap(again()).at - second, .milliseconds(200))
+    }
+
+    func testPhotoPlaysItsCueThroughTheSpeaker() async throws {
+        let manager = try await armed()
+        fake.speakerWritten = []
+        Task { _ = try? await manager.takePhoto() }
+        await until({ self.fake.count(of: 0x0d) == 1 }, "no photo request")
+        await until({ self.fake.speakerWritten.count > 0 }, "the photo cue never went out")
+    }
+
+    func testLensWaitsForASoundWriteAndOnlyTheLatestScreenIsDrawn() async throws {
+        let manager = try await armed()
+        manager.speaker.play(reply(seconds: 2))
+        await until { self.fake.speakerWritten.count > 10 }
+        var soundWritesBeforeLens: [Int] = []
+        fake.onWrite = { data in
+            if data.count > 1, data[0] == 1, data[1] == 0x21 { soundWritesBeforeLens.append(self.fake.speakerWritten.count) }
+        }
+        let lens = fake.count(of: 0x21)
+        let asked = fake.speakerWritten.count
+        let first = Task { try await manager.show(LensLayout.message("FIRST")) }
+        let second = Task { try await manager.show(LensLayout.message("SECOND")) }
+        try await first.value
+        try await second.value
+        XCTAssertEqual(fake.count(of: 0x21), lens + 1, "a screen replaced while waiting was drawn anyway")
+        XCTAssertEqual(fake.messages.last, try XCTUnwrap(
+            BrilliantManager.packets(.lensRows, LensLayout.payload(LensLayout.message("SECOND")), maxWrite: 182, halo: true).first
+        ))
+        XCTAssertGreaterThan(try XCTUnwrap(soundWritesBeforeLens.first), asked, "the lens did not let a sound write go first")
+
+        // Without sound, every screen goes out, at once.
+        await manager.speaker.disarm()
+        try await manager.show(LensLayout.message("ONE"))
+        try await manager.show(LensLayout.message("TWO"))
+        XCTAssertEqual(fake.count(of: 0x21), lens + 3)
     }
 }

@@ -80,6 +80,8 @@ public final class HaloSpeaker {
     private var holdRelease: Task<Void, Never>?
     private var statsWaiters: [UUID: CheckedContinuation<HaloSpeakerStats, Error>] = [:]
     private var failedText: String?
+    /// Counts paced writes, so `yieldSlot` can tell when one has gone out.
+    private var writesOut = 0
 
     /// How long `arm` waits for the glasses to report a failed start. Tests shorten it.
     var armSettle: Duration = .milliseconds(300)
@@ -199,7 +201,19 @@ public final class HaloSpeaker {
     /// Nothing more is written until the glasses confirm (0x0F) or 300 ms pass, so
     /// the next reply is not flushed with the old one.
     public func flush() async {
-        guard isArmed else { return }
+        guard dropQueued() else { return }
+        await sendFlush()
+    }
+
+    /// `flush()` without waiting: the sound queued here is gone before this returns,
+    /// so reply audio that arrives next cannot slip in ahead of the flush.
+    public func interrupt() {
+        guard dropQueued() else { return }
+        Task { await sendFlush() }
+    }
+
+    private func dropQueued() -> Bool {
+        guard isArmed else { return false }
         pacer.clear()
         pacer.holdUntilAck = true
         newStream()
@@ -211,6 +225,10 @@ public final class HaloSpeaker {
             guard !Task.isCancelled else { return }
             self?.releaseHold()
         }
+        return true
+    }
+
+    private func sendFlush() async {
         do {
             try await sendControl(Data([2]))
         } catch {
@@ -251,6 +269,35 @@ public final class HaloSpeaker {
         while isSpeaking, ContinuousClock.now < end {
             try? await Task.sleep(for: .milliseconds(20))
         }
+    }
+
+    /// What a write to the glasses' command characteristic is for.
+    enum WriteClass: Sendable {
+        /// Microphone, speaker and other small messages.
+        case control
+        case lens
+        case photo
+    }
+
+    /// Lets the next sound write go out before a write on the command link, so the
+    /// two do not compete for the same connection event. Returns at once unless
+    /// sound is going out. Waits until the pacer has written once more, or at most
+    /// 60 ms with plenty queued (35 frames or more), 120 ms with little queued, and
+    /// 200 ms when only the closing silence is left. Control messages wait 60 ms at most.
+    /// Returns false at once, without waiting, when no sound is going out.
+    @discardableResult
+    func yieldSlot(for kind: WriteClass) async -> Bool {
+        guard isArmed, pacer.isTransmitting, !pacer.holdUntilAck, timer != nil else { return false }
+        let depth = pacer.queuedFrames
+        var (limit, step) = depth >= 35 ? (60, 10) : depth > 0 ? (120, 12) : (200, 16)
+        if kind == .control { limit = min(limit, 60) }
+        let before = writesOut
+        var waited = 0
+        while waited < limit, writesOut == before, isArmed, pacer.isTransmitting {
+            try? await Task.sleep(for: .milliseconds(step))
+            waited += step
+        }
+        return true
     }
 
     // MARK: - From the glasses
@@ -316,6 +363,7 @@ public final class HaloSpeaker {
         }
         if let data = pacer.tick(now: now, canWrite: transport.canWriteSpeaker, maxWriteLength: transport.maxWriteLength) {
             transport.writeSpeakerNow(data)
+            writesOut &+= 1
         }
         if pacer.linkLost {
             log("Speaker: the link stopped taking sound")

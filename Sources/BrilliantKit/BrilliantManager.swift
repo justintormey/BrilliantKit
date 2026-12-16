@@ -203,6 +203,9 @@ public final class BrilliantManager {
     private var lastRows: Data?
     private var lensRetries = 0
     private var lensRetryTask: Task<Void, Never>?
+    /// Goes up with every screen asked for; a screen still waiting to go out is
+    /// skipped once a newer one exists.
+    private var lensScreen = 0
     /// Pauses before each retry of a write the glasses refused. Tests shorten them.
     var queueFullRetryDelays: [Duration] = [.milliseconds(150), .milliseconds(300), .milliseconds(450)]
     var busyRetryDelays: [Duration] = [.milliseconds(40), .milliseconds(80), .milliseconds(120)]
@@ -636,9 +639,19 @@ public final class BrilliantManager {
     // MARK: - Camera
 
     /// Takes one photo and returns the JPEG. Throws if it does not arrive whole.
-    public func takePhoto() async throws -> Data {
+    /// - Parameter waitForSpeechGap: first wait, at most 2.5 s, for the glasses'
+    ///   speaker to pause between words, as for a photo the model asked for.
+    ///   A photo the user asked for (a double press) should not wait.
+    public func takePhoto(waitForSpeechGap: Bool = false) async throws -> Data {
         guard connectionState == .ready else { throw BrilliantError.notReady }
         guard photoWaiter == nil else { throw BrilliantError.busy }
+        if waitForSpeechGap {
+            await speaker.waitForSpeechGap()
+            guard connectionState == .ready else { throw BrilliantError.notReady }
+            guard photoWaiter == nil else { throw BrilliantError.busy }
+        }
+        // The glasses' own photo tone cannot play while their speaker stream is open.
+        if speaker.isArmed { speaker.playCue(.photo) }
         let id = UUID()
         return try await withCheckedThrowingContinuation { continuation in
             photoWaiter = (id, continuation)
@@ -689,7 +702,16 @@ public final class BrilliantManager {
         lensRetries = 0
         lensRetryTask?.cancel()
         lensRetryTask = nil
-        try await send(.lensRows, payload)
+        lensScreen &+= 1
+        try await sendLens(payload)
+    }
+
+    /// While the speaker plays, a screen waits for a gap in the sound; a newer
+    /// screen asked for meanwhile replaces it, so only the latest is drawn.
+    /// Without sound every screen goes out in turn, as before.
+    private func sendLens(_ payload: Data) async throws {
+        let screen = lensScreen
+        try await send(.lensRows, payload, isCurrent: { [weak self] in self?.lensScreen == screen })
     }
 
     /// The lens did not wake for the last screen: send it again, up to 3 times.
@@ -702,7 +724,7 @@ public final class BrilliantManager {
             guard !Task.isCancelled else { return }
             lensRetryTask = nil
             guard connectionState == .ready, lastRows == rows else { return }
-            try? await send(.lensRows, rows)
+            try? await sendLens(rows)
         }
     }
 
@@ -730,10 +752,21 @@ public final class BrilliantManager {
 
     // MARK: - Messages
 
-    private func send(_ type: BrilliantMessageType, _ payload: Data) async throws {
+    /// - Parameter isCurrent: checked just before the write; false skips it.
+    private func send(
+        _ type: BrilliantMessageType, _ payload: Data, isCurrent: (@MainActor () -> Bool)? = nil
+    ) async throws {
         let packets = try Self.packets(type, payload, maxWrite: transport.maxWriteLength, halo: isHalo)
+        let kind: HaloSpeaker.WriteClass = switch type {
+        case .lensRows: .lens
+        case .cameraCapture: .photo
+        default: .control
+        }
         // Halo silently drops an unacknowledged write when it is busy.
-        try await write(packets, acknowledged: isHalo, resetType: isHalo && packets.count > 1 ? type : nil)
+        try await write(
+            packets, acknowledged: isHalo, resetType: isHalo && packets.count > 1 ? type : nil,
+            yieldingTo: isHalo ? kind : nil, isCurrent: isCurrent
+        )
     }
 
     /// `[0x01][type][size hi][size lo][payload]`, then continuations: Frame's are
@@ -768,12 +801,22 @@ public final class BrilliantManager {
     /// serial write chain, so no other message's packet lands between them. When
     /// `resetType` is set and a packet fails, the glasses are told to drop the
     /// half message (0x7E) and the whole message is sent once more.
-    private func write(_ packets: [Data], acknowledged: Bool, resetType: BrilliantMessageType?) async throws {
+    ///
+    /// With `yieldingTo`, the message first lets a sound write go out (see
+    /// `HaloSpeaker.yieldSlot`); that wait happens in its turn in the chain, so
+    /// messages still go out in the order asked for.
+    private func write(
+        _ packets: [Data], acknowledged: Bool, resetType: BrilliantMessageType?,
+        yieldingTo kind: HaloSpeaker.WriteClass? = nil, isCurrent: (@MainActor () -> Bool)? = nil
+    ) async throws {
         let previous = lastWrite
         let transport = self.transport
+        let speaker = self.speaker
         let queueFull = queueFullRetryDelays, busy = busyRetryDelays
         let task = Task {
             _ = await previous?.result
+            // Only a message that waited for sound can have been replaced meanwhile.
+            if let kind, await speaker.yieldSlot(for: kind), let isCurrent, !isCurrent() { return }
             do {
                 try await Self.writeAll(packets, to: transport, acknowledged: acknowledged, queueFull: queueFull, busy: busy)
             } catch {

@@ -185,6 +185,9 @@ final class VirtualHaloTests: XCTestCase {
         _ = try await gemini(["say": "Yes. It opens at nine."])
         try await until("text") { heard == "Yes. It opens at nine." }
         XCTAssertFalse(session.isSpeaking)
+        XCTAssertFalse(session.playsRepliesOnGlasses)
+        let speaker = try await halo(["state": true])["speaker"] as? Bool
+        XCTAssertEqual(speaker, false, "text-only replies opened the glasses' speaker")
         try await until("the answer on the lens") { (try await self.halo(["lens": true])["rows"] as? [Int])?.count == 3 }
     }
 
@@ -386,5 +389,144 @@ final class VirtualHaloTests: XCTestCase {
         let heard = (energy / Double(bytes / 2)).squareRoot()
         let said = (sound.pcm.reduce(0.0) { $0 + Double($1) * Double($1) } / Double(sound.pcm.count)).squareRoot()
         XCTAssertEqual(20 * log10(heard / said), 0, accuracy: 3, "heard \(heard) RMS, said \(said)")
+    }
+
+    // MARK: Replies on the glasses' speaker
+
+    private func events() async throws -> [String] { try await halo(["events": true])["events"] as? [String] ?? [] }
+    private func speaker() async throws -> [String: Any] { try await halo(["speaker": true]) }
+    private func played() async throws -> Data {
+        Data(base64Encoded: try await speaker()["received"] as? String ?? "") ?? Data()
+    }
+    private func speakerWrites() async throws -> [Int] { try await speaker()["writes"] as? [Int] ?? [] }
+    /// `count` words, 1/3 s of sound each.
+    private func words(_ count: Int) -> String { (1...count).map { "word\($0)" }.joined(separator: " ") }
+
+    func testRepliesPlayOnTheGlassesSpeaker() async throws {
+        await connect()
+        try await startTalking()
+        XCTAssertTrue(session.playsRepliesOnGlasses)
+        try await until("speaker open") { (try await self.halo(["state": true])["speaker"] as? Bool) == true }
+        try await Task.sleep(for: .milliseconds(1200))   // the listening cue and its closing silence
+        _ = try await halo(["speaker_reset": true])
+
+        _ = try await gemini(["say": words(6)])   // 2 s
+        try await until("speaking") { self.session.isSpeaking }
+        try await until("a second of the reply played") { try await self.played().count >= 100 * 40 }
+        try await until("the reply finished", seconds: 10) { !self.session.isSpeaking }
+
+        let writes = try await speakerWrites()
+        XCTAssertFalse(writes.isEmpty)
+        XCTAssertTrue(writes.allSatisfy { $0 % 40 == 0 && $0 <= 182 }, "writes \(Set(writes))")
+        let sound = try await played()
+        XCTAssertEqual(sound.count % 40, 0)
+        let decoder = try LC3Decoder()
+        var sum = 0.0, count = 0
+        for start in stride(from: 0, to: sound.count, by: 40) {
+            let pcm = try decoder.decode(Array(sound[start..<start + 40]))
+            sum += pcm.reduce(0.0) { $0 + Double($1) * Double($1) }
+            count += pcm.count
+        }
+        let rms = (sum / Double(max(1, count))).squareRoot()
+        XCTAssertGreaterThan(rms, 150, "the reply played as silence")
+        let stats = try await speaker()["stats"] as? [String: Any]
+        XCTAssertEqual(stats?["ble_rejected_bytes"] as? Int, 0, "the glasses' ring overflowed")
+    }
+
+    func testMicStartsBeforeTheSpeakerIsArmed() async throws {
+        await connect()
+        let before = try await events().count
+        let starting = Task { try await self.startTalking() }
+        try await until("microphone on") { (try await self.halo(["state": true])["mic"] as? Bool) == true }
+        // Straight after the press, while the speaker opens and Gemini connects.
+        _ = try await halo(["mic": try lc3Sound(frames: 100).lc3.base64EncodedString()])
+        try await starting.value
+        let seen = Array(try await events().dropFirst(before))
+        let mic = try XCTUnwrap(seen.firstIndex(of: "mic_start"), "\(seen)")
+        let speaker = try XCTUnwrap(seen.firstIndex(of: "speaker_start"), "\(seen)")
+        XCTAssertLessThan(mic, speaker, "the speaker was opened before the microphone: \(seen)")
+        try await until("the first words reached Gemini") {
+            (try await self.gemini(["log": true])["audio_bytes"] as? Int ?? 0) >= 32000 - 640
+        }
+    }
+
+    func testTalkingOverTheGlassesReplyInterruptsIt() async throws {
+        await connect()
+        try await startTalking()
+        XCTAssertTrue(session.playsRepliesOnGlasses)
+        _ = try await gemini(["say": words(12)])   // 4 s
+        try await until("speaking") { self.session.isSpeaking }
+        let heardBefore = try await gemini(["log": true])["audio_bytes"] as? Int ?? 0
+        _ = try await halo(["mic": try lc3Sound(frames: 100).lc3.base64EncodedString()])
+        try await until("the user's voice reached Gemini during the reply") {
+            (try await self.gemini(["log": true])["audio_bytes"] as? Int ?? 0) > heardBefore + 16000
+        }
+        XCTAssertTrue(session.isSpeaking, "the reply ended before the user talked over it")
+
+        let stops = try await events().filter { $0 == "speaker_stop" }.count
+        _ = try await gemini(["send": ["serverContent": ["interrupted": true]]])
+        try await until("quiet") { !self.session.isSpeaking }
+        try await until("the glasses flushed their speaker") {
+            try await self.events().filter { $0 == "speaker_stop" }.count > stops
+        }
+        let open = try await halo(["state": true])["speaker"] as? Bool
+        XCTAssertEqual(open, true, "a flush keeps the stream open")
+        try await Task.sleep(for: .milliseconds(200))
+        let writes = try await speakerWrites().count
+        try await Task.sleep(for: .milliseconds(500))
+        let later = try await speakerWrites().count
+        XCTAssertEqual(later, writes, "the old reply kept going after the interruption")
+    }
+
+    func testHushFlushesTheGlassesSpeaker() async throws {
+        await connect()
+        try await startTalking()
+        _ = try await gemini(["say": words(12)])
+        try await until("speaking") { self.session.isSpeaking }
+        let stops = try await events().filter { $0 == "speaker_stop" }.count
+        session.stopSpeaking()
+        XCTAssertFalse(session.isSpeaking)
+        try await until("the glasses flushed their speaker") {
+            try await self.events().filter { $0 == "speaker_stop" }.count > stops
+        }
+        try await Task.sleep(for: .milliseconds(200))
+        let writes = try await speakerWrites().count
+        try await Task.sleep(for: .milliseconds(500))
+        let later = try await speakerWrites().count
+        XCTAssertEqual(later, writes, "the reply kept playing after Hush")
+        XCTAssertFalse(session.isSpeaking)
+    }
+
+    func testSpeakerComesBackAfterALinkDrop() async throws {
+        await connect()
+        try await startTalking()
+        let opened = try await events().filter { $0 == "speaker_start" }.count
+        _ = try await halo(["drop": true])
+        try await until("noticed the drop", seconds: 5) { self.session.notice != nil }
+        try await until("listening again", seconds: 15) { self.session.isListening && self.session.notice == nil }
+        try await until("a new speaker stream") {
+            let started = try await self.events().filter { $0 == "speaker_start" }.count
+            let streaming = try await self.halo(["state": true])["speaker"] as? Bool
+            return started > opened && streaming == true && self.manager.speaker.isArmed
+        }
+        XCTAssertTrue(session.playsRepliesOnGlasses, "replies moved to the iPhone for good")
+        try await Task.sleep(for: .milliseconds(1200))
+        _ = try await halo(["speaker_reset": true])
+        _ = try await gemini(["say": words(3)])
+        try await until("the next reply reached the glasses") { try await self.played().count >= 50 * 40 }
+    }
+
+    func testModelPhotoWaitsForAPauseInTheReply() async throws {
+        await connect()
+        try await startTalking()
+        _ = try await gemini(["say": words(15)])   // 5 s, longer than the 2.5 s limit
+        try await until("speaking") { self.session.isSpeaking }
+        let asked = Date()
+        _ = try await gemini(["tool": "look"])
+        try await until("photo reached Gemini", seconds: 15) {
+            (try await self.gemini(["log": true])["tool_results"] as? [Any])?.count == 1
+        }
+        XCTAssertGreaterThanOrEqual(Date().timeIntervalSince(asked), 2.4, "the photo did not wait for the reply")
+        XCTAssertEqual(photos.count, 1)
     }
 }
