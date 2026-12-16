@@ -9,7 +9,8 @@ next is set through the control port (port + 1000), one JSON object per line.
   {"send": {...}}         any raw message
   {"close": true}         drop the connection
   {"refuse": "reason"}    refuse the next connection ("" to stop)
-  {"log": true}           reply: what the app has sent so far
+  {"log": true}           reply: what the app has sent so far (audio_energy is the
+                          sum of the squares of every audio sample)
 """
 import asyncio
 import base64
@@ -28,7 +29,7 @@ class Server:
         self.reset()
 
     def reset(self):
-        self.seen = {"setups": [], "audio_bytes": 0, "photos": [], "stream_photos": [], "texts": [], "tool_results": [], "unknown": []}
+        self.seen = {"setups": [], "audio_bytes": 0, "audio_energy": 0, "photos": [], "stream_photos": [], "texts": [], "tool_results": [], "unknown": []}
 
     async def app(self, socket):
         if self.refuse:
@@ -45,7 +46,10 @@ class Server:
                 part = message["realtimeInput"]
                 if "audio" in part:
                     assert part["audio"]["mimeType"] == "audio/pcm;rate=16000"
-                    self.seen["audio_bytes"] += len(base64.b64decode(part["audio"]["data"]))
+                    sound = base64.b64decode(part["audio"]["data"])
+                    self.seen["audio_bytes"] += len(sound)
+                    samples = struct.unpack(f"<{len(sound) // 2}h", sound[:len(sound) // 2 * 2])
+                    self.seen["audio_energy"] += sum(x * x for x in samples)
                 elif "video" in part:
                     assert part["video"]["mimeType"] == "image/jpeg"
                     self.seen["stream_photos"].append(len(base64.b64decode(part["video"]["data"])))

@@ -9,11 +9,12 @@ import time
 from pathlib import Path
 
 import pytest
-from halo_emulator import HaloEmulator
+from halo_ext import ExtHaloEmulator as HaloEmulator
 from PIL import Image
 
 APP = Path(__file__).parents[2] / "Sources/BrilliantKit/Resources/halo_app.lua"
 MIC_DATA, MIC_END, PHOTO_DATA, PHOTO_END = 5, 6, 7, 8
+MIC_LC3 = 0x11
 BUTTON, READY, BATTERY, NOTICE = 9, 0x0A, 0x0C, 0x0E
 TAKE_PHOTO, SCREEN, BUTTON_SEEN, MIC = 0x0D, 0x21, 0x22, 0x30
 
@@ -65,8 +66,10 @@ def halo(tmp_path):
 
 
 def test_ready_message_and_battery(halo):
-    assert halo.sent(READY)[0][1] == 1
-    assert len(halo.sent(READY)[0]) > 2
+    ready = halo.sent(READY)[0]
+    assert ready[1] == 2
+    assert ready[2] & 0b10  # the emulator has an echo canceller
+    assert ready[3:].decode() == "0.8.34-emulator"
     assert until(lambda: halo.sent(BATTERY))
     assert halo.sent(BATTERY)[0][1] == 85
 
@@ -236,3 +239,90 @@ def test_long_mixed_use(halo):
     assert until(lambda: sum(len(p) - 1 for p in halo.sent(MIC_DATA)) == 300 * 640)
     assert not halo.sent(NOTICE)
     assert halo.printed == []
+
+
+def test_lc3_mic_sends_whole_frames_in_order(halo):
+    halo.send(message(MIC, bytes([1, 16, 1, 3])))
+    mic = halo.emu._microphone
+    assert until(lambda: mic._streaming)
+    assert mic._use_lc3 and mic._aec and mic._voice
+    assert mic._lc3_frame_bytes == 40
+    assert 7 in halo.emu._sound.tones
+    sound = bytes((i * 37 + 11) % 256 for i in range(10 * 40 + 17))
+    at = 0
+    for size in (13, 61, 7, 99, 40, 1, 83, 113):  # reads that end mid-frame
+        halo.emu.inject_microphone_data(sound[at:at + size])
+        at += size
+        time.sleep(0.03)
+    assert at == len(sound)
+    lc3 = lambda: halo.sent(MIC_LC3)
+    assert until(lambda: sum(len(p) - 2 for p in lc3()) == 400)
+    time.sleep(0.2)
+    packets = lc3()
+    assert all((len(p) - 2) % 40 == 0 and len(p) - 2 >= 40 for p in packets)
+    assert all(len(p) <= halo.emu._bluetooth.max_length() for p in packets)
+    assert [p[1] for p in packets] == list(range(len(packets)))
+    assert b"".join(p[2:] for p in packets) == sound[:400]
+    assert not halo.sent(MIC_DATA)
+    halo.send(message(MIC, b"\x00"))
+    assert until(lambda: halo.sent(MIC_END))
+
+
+def test_lc3_mic_fills_packets_and_wraps_the_sequence(halo):
+    halo.send(message(MIC, bytes([1, 16, 1, 3])))
+    assert until(lambda: halo.emu._microphone._streaming)
+    sound = bytes(i % 251 for i in range(300 * 240))
+    for at in range(0, len(sound), 4800):
+        halo.emu.inject_microphone_data(sound[at:at + 4800])
+        time.sleep(0.02)
+    assert until(lambda: sum(len(p) - 2 for p in halo.sent(MIC_LC3)) == len(sound), 8)
+    packets = halo.sent(MIC_LC3)
+    assert max(len(p) for p in packets) == 242  # 6 frames: as many as one packet holds
+    assert [p[1] for p in packets] == [i & 0xFF for i in range(len(packets))]
+    assert len(packets) > 256
+    assert b"".join(p[2:] for p in packets) == sound
+
+
+def test_pcm_mic_unchanged_for_two_byte_message(halo):
+    halo.send(message(MIC, b"\x01\x10"))
+    mic = halo.emu._microphone
+    assert until(lambda: mic._streaming)
+    assert not mic._use_lc3 and not mic._aec and not mic._voice
+    sound = bytes(range(256)) * 4
+    halo.emu.inject_microphone_data(sound)
+    assert until(lambda: b"".join(p[1:] for p in halo.sent(MIC_DATA)) == sound)
+    assert not halo.sent(MIC_LC3)
+
+
+def test_pcm_mic_with_four_byte_message_and_quiet_start(halo):
+    halo.send(message(MIC, bytes([1, 8, 0, 4])))
+    mic = halo.emu._microphone
+    assert until(lambda: mic._streaming)
+    assert not mic._use_lc3
+    time.sleep(0.1)
+    assert halo.emu._sound.tones == []
+    halo.emu.inject_microphone_data(b"\x01\x02" * 100)
+    assert until(lambda: sum(len(p) - 1 for p in halo.sent(MIC_DATA)) == 200)
+
+
+def test_lc3_mic_restarts_only_for_a_new_config(halo):
+    mic = halo.emu._microphone
+    halo.send(message(MIC, bytes([1, 16, 1, 3])))
+    assert until(lambda: mic.starts == 1)
+    halo.send(message(MIC, bytes([1, 16, 1, 7])))  # only the quiet bit differs
+    halo.send(message(MIC, bytes([1, 16, 1, 3])))
+    time.sleep(0.2)
+    assert mic.starts == 1 and not halo.sent(MIC_END)
+    halo.emu.inject_microphone_data(b"\x09" * 70)
+    assert until(lambda: halo.sent(MIC_LC3))
+    halo.send(message(MIC, bytes([1, 16, 0, 0])))  # back to PCM: stopped, then started again
+    assert until(lambda: mic.starts == 2)
+    assert until(lambda: halo.sent(MIC_END))
+    assert not mic._use_lc3 and not mic._aec
+    halo.send(message(MIC, bytes([1, 16, 1, 1])))  # LC3 again: the sequence and the half frame start over
+    assert until(lambda: mic.starts == 3)
+    assert until(lambda: len(halo.sent(MIC_END)) == 2)
+    halo.emu.inject_microphone_data(b"\x0a" * 40)
+    assert until(lambda: len(halo.sent(MIC_LC3)) == 2)
+    assert halo.sent(MIC_LC3)[1] == bytes([MIC_LC3, 0]) + b"\x0a" * 40
+    assert mic._aec and not mic._voice

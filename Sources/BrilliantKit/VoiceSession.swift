@@ -307,6 +307,11 @@ public final class VoiceSession {
 
     private func startGlassesMicrophone(_ glasses: BrilliantManager) async throws {
         glasses.haloMicrophoneRate = 16000
+        // Firmware with an echo canceller gets the compressed microphone, with the
+        // canceller on; older firmware stays on 16 kHz PCM.
+        let cancelsEcho = glasses.capabilities.contains(.echoCancelling)
+        glasses.haloMicrophoneCodec = cancelsEcho ? .lc3 : .pcm
+        glasses.haloMicrophoneEchoCancelling = cancelsEcho
         microphoneRate = glasses.microphoneRate
         glasses.onAudioData = { [weak self] data in
             guard let self else { return }

@@ -4,10 +4,11 @@
 --
 -- Phone to glasses: one Bluetooth write per message, [type][size hi][size lo][payload].
 -- Glasses to phone: [type][payload]. Types match BrilliantMessageType in Swift.
+-- READY is [protocol][capabilities][firmware version].
 
-local PROTOCOL = 1
+local PROTOCOL = 2
 
-local MIC_DATA, MIC_END = 0x05, 0x06
+local MIC_DATA, MIC_END, MIC_LC3 = 0x05, 0x06, 0x11
 local PHOTO_DATA, PHOTO_END = 0x07, 0x08
 local BUTTON, READY, BATTERY, NOTICE = 0x09, 0x0a, 0x0c, 0x0e
 local TAKE_PHOTO, SCREEN, BUTTON_SEEN, MIC = 0x0d, 0x21, 0x22, 0x30
@@ -16,11 +17,14 @@ local NOTICE_PHOTO_FAILED, NOTICE_MIC_LOST, NOTICE_STOPPED = 1, 2, 3
 local QUALITY = { [0] = 'VERY_LOW', 'LOW', 'MEDIUM', 'HIGH', 'VERY_HIGH' }
 local COLORS = { [0] = 0xFFFFFF, 0x4DD2FF, 0xFFB000, 0xFF5050, 0x9A9A9A }
 local ROW_HEIGHT = 20
+local LC3_FRAME = 40 -- bytes in one 10 ms LC3 frame at 16 kHz and 32 kbps
 
 local inbox, outbox = {}, {}
 local rows = {}
 local lens_on = false
 local mic_on = false
+local mic_running = nil -- the running microphone's rate, codec and echo flags
+local mic_lc3, mic_seq, mic_carry = false, 0, ''
 local photo = nil
 local press_deadline, message_until = nil, nil
 local connected = true
@@ -132,30 +136,76 @@ end
 
 -- Microphone ------------------------------------------------------------
 
+-- codec 0 is PCM, 1 is LC3 (16 kHz, 10 ms frames, 32 kbps: 40 bytes a frame).
+-- flags: bit0 echo cancelling, bit1 voice filter, bit2 quiet (no start tone).
+local function mic_config(rate, codec, flags)
+    if codec == 1 then
+        return { encoder = 'lc3', sample_rate = 16000, channels = 1, duration = 1000, bitrate = 32000,
+                 gain = 3, aec = flags & 1 == 1, voice = flags & 2 == 2 }
+    end
+    return { sample_rate = rate, bit_depth = 16, channels = 1 }
+end
+
+-- Whole LC3 frames that fit in one packet after the type and sequence bytes.
+local function lc3_packet_bytes()
+    return math.max(LC3_FRAME, (math.min(frame.bluetooth.max_length() - 2, 240) // LC3_FRAME) * LC3_FRAME)
+end
+
 local function stop_mic()
     if mic_on then
         mic_on = false
+        mic_running = nil
         try(frame.microphone.stop)
+        -- Whatever was captured before the stop is dropped, not sent late.
+        try(function()
+            for _ = 1, 100 do
+                if frame.microphone.read(200) == nil then return end
+            end
+        end)
         send(string.char(MIC_END), 0.5)
     end
 end
 
-local function start_mic(rate)
-    if mic_on then return end -- apps re-send "on" after every reply
-    local ok, err = try(frame.microphone.start, { sample_rate = rate, bit_depth = 16, channels = 1 })
+-- `retry_window` is how long, in seconds, a busy microphone is tried again.
+local function start_mic(rate, codec, flags, retry_window)
+    codec = codec == 1 and 1 or 0
+    if codec == 1 then rate = 16000 end
+    local wanted = string.format('%d/%d/%d', rate, codec, flags & 3) -- the quiet bit is not config
+    if mic_on then
+        if mic_running == wanted then return end -- apps re-send "on" after every reply
+        -- A second start{} tears the running capture down before it reads its
+        -- table, so stop cleanly first and the phone sees MIC_END.
+        stop_mic()
+    end
+    local give_up = now() + retry_window
+    local ok, err
+    while true do
+        ok, err = try(frame.microphone.start, mic_config(rate, codec, flags))
+        if ok or now() >= give_up then break end
+        frame.sleep(0.01)
+    end
     mic_on = ok
     if ok then
-        tone(7)
+        mic_running = wanted
+        mic_lc3, mic_seq, mic_carry = codec == 1, 0, ''
+        if codec == 1 then
+            -- start{} already set these; asked again in case a firmware ignores the fields
+            if flags & 1 == 1 and frame.microphone.aec then try(frame.microphone.aec, true) end
+            if flags & 2 == 2 and frame.microphone.voice then try(frame.microphone.voice, true) end
+        end
+        if flags & 4 == 0 then tone(7) end
     else
+        mic_running = nil
         notice(NOTICE_MIC_LOST, err)
     end
 end
 
 local function pump_mic()
-    for _ = 1, 8 do
-        local ok, sound = try(frame.microphone.read, chunk_size())
+    for _ = 1, 10 do
+        local ok, sound = try(frame.microphone.read, mic_lc3 and lc3_packet_bytes() or chunk_size())
         if not ok then
             mic_on = false
+            mic_running = nil
             try(frame.microphone.stop)
             notice(NOTICE_MIC_LOST, sound)
             return
@@ -165,7 +215,19 @@ local function pump_mic()
             return
         end
         if sound == '' then return end
-        send(string.char(MIC_DATA) .. sound, 0.1)
+        if mic_lc3 then
+            -- Reads need not end on a frame boundary; the part frame waits for the next read.
+            local data = mic_carry .. sound
+            local whole = #data - #data % LC3_FRAME
+            mic_carry = data:sub(whole + 1)
+            if whole > 0 then
+                send(string.char(MIC_LC3, mic_seq) .. data:sub(1, whole), 0.1)
+                -- Counted even when the send is dropped, so the phone sees the gap.
+                mic_seq = (mic_seq + 1) & 0xFF
+            end
+        else
+            send(string.char(MIC_DATA) .. sound, 0.1)
+        end
     end
 end
 
@@ -240,7 +302,8 @@ local function handle(message)
         draw(parse_rows(payload))
     elseif kind == MIC then
         if payload:byte(1) == 1 then
-            start_mic(payload:byte(2) == 8 and 8000 or 16000)
+            -- [on][rate/1000][codec][flags]; the two-byte form is PCM without echo cancelling
+            start_mic(payload:byte(2) == 8 and 8000 or 16000, payload:byte(3) or 0, payload:byte(4) or 0, 0)
         else
             stop_mic()
         end
@@ -255,6 +318,7 @@ local function phone_gone()
     local was_busy = mic_on or photo ~= nil
     if mic_on then
         mic_on = false
+        mic_running = nil
         try(frame.microphone.stop)
     end
     if photo then end_photo() end
@@ -300,6 +364,19 @@ local function send_battery()
     end
 end
 
+-- What this firmware can do: bit0 speaker, bit1 echo cancelling, bit2 sound
+-- wake, bit3 standby, bit4 display pan, bit5 charging report.
+local function capabilities()
+    local caps = 0
+    if frame.speaker then caps = caps | 1 end
+    if frame.microphone.aec then caps = caps | 2 end
+    if frame.microphone.aad_callback then caps = caps | 4 end
+    if frame.standby then caps = caps | 8 end
+    if frame.display.set_pan then caps = caps | 16 end
+    if frame.battery_charging then caps = caps | 32 end
+    return caps
+end
+
 local function forget_callbacks()
     frame.bluetooth.receive_callback(nil)
     frame.button.single(nil)
@@ -317,8 +394,10 @@ local function run()
     try(frame.imu.tap_callback, function(kind) outbox[#outbox + 1] = taps[kind] or 4 end)
 
     try(frame.camera.power_save, true)
+    -- The echo canceller's tuning is shared by every program; start from the defaults.
+    if frame.microphone.aec_tune then try(frame.microphone.aec_tune, 'defaults') end
     blank_lens()
-    send(string.char(READY, PROTOCOL) .. tostring(frame.FIRMWARE_VERSION), 2)
+    send(string.char(READY, PROTOCOL, capabilities()) .. tostring(frame.FIRMWARE_VERSION), 2)
 
     local next_battery = 0
     while true do

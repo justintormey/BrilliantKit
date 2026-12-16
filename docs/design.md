@@ -39,3 +39,5 @@ Measured against the real service on 2026-12-04, with `gemini-4-live`:
 ## Sound
 
 `haloMicrophoneRate` defaults to 8000 for apps that convert the sound themselves. `VoiceSession` asks for 16000, which is what Gemini takes.
+
+`haloMicrophoneCodec` defaults to PCM. With `.lc3` the glasses send 16 kHz LC3 (10 ms frames, 32 kbps, 40 bytes a frame) as `[0x11][sequence][whole frames]`, an eighth of the PCM bytes, and the kit decodes it back to 16 kHz PCM before `onAudioData`. A gap in the sequence is filled with up to 300 ms of the codec's concealment. `VoiceSession` uses LC3 with the echo canceller on when the glasses' READY message reports one (capabilities bit 1), and PCM otherwise.

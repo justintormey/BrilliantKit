@@ -4,12 +4,14 @@
     port + 1000                      controls, one JSON object per line:
       {"button": "single"}           press ("single", "double", "long")
       {"tap": "double"}
-      {"mic": "<base64 PCM>"}        sound for the microphone
+      {"mic": "<base64 bytes>"}      sound for the microphone: PCM, or LC3 frames
+                                     when the program asked for LC3 (bytes go in as given)
       {"picture": "<base64 image>"}  what the camera sees
       {"camera_error": true}         the next photo fails
       {"drop": true}                 cut the link
       {"lens": true}                 reply: what is lit, and a PNG
-      {"state": true}                reply: microphone and camera on or off
+      {"state": true}                reply: microphone and camera on or off, and the
+                                     microphone's encoder, aec, voice and gain
 
 It copies the firmware's command line: one write is one line, split again on
 any newline inside it, and 0x03 interrupts. It does not copy radio timing,
@@ -26,7 +28,7 @@ import sys
 import tempfile
 import threading
 
-from halo_emulator import HaloEmulator
+from halo_ext import ExtHaloEmulator as HaloEmulator
 from PIL import Image, ImageDraw
 
 logging.basicConfig(level=logging.INFO, format="%(message)s")
@@ -104,7 +106,7 @@ class Glasses:
             self.client.shutdown(socket.SHUT_RDWR)
         if "state" in command:
             return {"mic": self.emu._microphone._streaming, "camera": self.emu._camera._active,
-                    "running": self.emu.is_running()}
+                    "running": self.emu.is_running(), **self.emu._microphone.state()}
         if "lens" in command:
             picture = self.emu.get_framebuffer().convert("RGB")
             circle = Image.new("L", (256, 256), 0)

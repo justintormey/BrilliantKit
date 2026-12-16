@@ -44,14 +44,38 @@ public enum BrilliantMessageType: UInt8, Sendable {
     case photoEnd = 0x08
     case buttonEvent = 0x09       // BrilliantKit convention (see above)
     case hudBitmap = 0x20         // 1-bit HUD bitmap blit (BrilliantKit)
-    case appReady = 0x0a          // halo_app.lua started: [protocol][firmware version]
+    case appReady = 0x0a          // halo_app.lua started: [protocol][capabilities][firmware version]
     case textDisplay = 0x0b
     case batteryStatus = 0x0c
     case cameraCapture = 0x0d
     case notice = 0x0e            // halo_app.lua reports a fault: [code][text]
+    case audioLC3 = 0x11          // Halo only: [sequence][LC3 frames, 40 bytes each]
     case lensRows = 0x21          // Halo only: a whole screen of text
     case buttonSeen = 0x22        // Halo only: the phone is handling the press
     case microphoneControl = 0x30
+}
+
+/// What the firmware on a Halo can do, from the glasses program's READY message.
+public struct HaloCapabilities: OptionSet, Sendable {
+    public let rawValue: UInt8
+    public init(rawValue: UInt8) { self.rawValue = rawValue }
+
+    public static let speaker = HaloCapabilities(rawValue: 1 << 0)
+    /// The microphone can cancel the glasses' own speaker (`frame.microphone.aec`).
+    public static let echoCancelling = HaloCapabilities(rawValue: 1 << 1)
+    public static let soundWake = HaloCapabilities(rawValue: 1 << 2)
+    public static let standby = HaloCapabilities(rawValue: 1 << 3)
+    public static let displayPan = HaloCapabilities(rawValue: 1 << 4)
+    public static let chargingReport = HaloCapabilities(rawValue: 1 << 5)
+}
+
+/// How Halo's microphone sound travels over Bluetooth.
+public enum HaloMicrophoneCodec: UInt8, Sendable {
+    /// 16-bit PCM at `haloMicrophoneRate`.
+    case pcm = 0
+    /// LC3 at 16 kHz, 32 kbps: an eighth of the PCM bytes. Decoded on the phone,
+    /// so `onAudioData` still gets 16 kHz PCM.
+    case lc3 = 1
 }
 
 /// Button/tap sub-codes carried in a `buttonEvent` frame's payload byte.
@@ -86,6 +110,8 @@ public final class BrilliantManager {
     public private(set) var deviceType: BrilliantDeviceType = .unknown
     public private(set) var batteryLevel: Int?
     public private(set) var firmwareVersion: String?
+    /// What the glasses' firmware can do. Empty until the Halo program is running.
+    public private(set) var capabilities: HaloCapabilities = []
     /// What went wrong last, in words for the user. Nil when all is well.
     public private(set) var problem: String?
     /// The glasses did not answer, probably because another app's startup
@@ -101,7 +127,18 @@ public final class BrilliantManager {
 
     /// Halo can send 8000 or 16000. Frame always sends 8000.
     public var haloMicrophoneRate = 8000
-    public var microphoneRate: Int { isHalo ? haloMicrophoneRate : 8000 }
+    /// PCM unless asked for. LC3 always runs at 16 kHz.
+    public var haloMicrophoneCodec: HaloMicrophoneCodec = .pcm
+    /// Asks the glasses to cancel their own speaker and filter for voice.
+    /// Only takes effect with LC3, and only where `capabilities` has `.echoCancelling`.
+    public var haloMicrophoneEchoCancelling = false
+    /// The glasses skip their start tone, for an app that plays its own cue.
+    public var haloMicrophoneQuiet = false
+    /// The rate of the PCM `onAudioData` delivers.
+    public var microphoneRate: Int {
+        guard isHalo else { return 8000 }
+        return haloMicrophoneCodec == .lc3 ? 16000 : haloMicrophoneRate
+    }
 
     // Callbacks, all on the main actor.
     public var onAudioData: ((Data) -> Void)?
@@ -140,6 +177,7 @@ public final class BrilliantManager {
     private var readyWaiter: (id: UUID, continuation: CheckedContinuation<Void, Error>)?
     private var photoWaiter: (id: UUID, continuation: CheckedContinuation<Data, Error>)?
     private var photo = PhotoAssembler()
+    private var micDecoder = LC3MicDecoder()
     private var lastLuaText: String?
 
     /// - Parameter restoreIdentifier: pass one only if the app has the
@@ -257,6 +295,8 @@ public final class BrilliantManager {
     private func cleanup() {
         deviceType = .unknown
         batteryLevel = nil
+        capabilities = []
+        micDecoder.reset()
         lastWrite = nil
         replies = []
         finishReply(.failure(BrilliantError.notConnected))
@@ -504,10 +544,21 @@ public final class BrilliantManager {
 
     public func setMicrophoneEnabled(_ enabled: Bool) async throws {
         guard connectionState == .ready else { throw BrilliantError.notReady }
-        var payload = Data([enabled ? 1 : 0])
-        if isHalo { payload.append(UInt8(haloMicrophoneRate / 1000)) }
+        let payload = isHalo ? haloMicrophonePayload(enabled) : Data([enabled ? 1 : 0])
+        // A new stream starts with a new decoder: a stale one gives silence for seconds.
+        if enabled { micDecoder.reset() }
         try await send(.microphoneControl, payload)
         logEvent("Microphone \(enabled ? "on" : "off")")
+    }
+
+    /// `[on][rate/1000]`, or `[on][rate/1000][codec][flags]` when LC3 or a flag is
+    /// asked for. Flags: bit0 echo cancelling, bit1 voice filter, bit2 quiet.
+    func haloMicrophonePayload(_ enabled: Bool) -> Data {
+        let lc3 = haloMicrophoneCodec == .lc3
+        var payload = Data([enabled ? 1 : 0, UInt8((lc3 ? 16000 : haloMicrophoneRate) / 1000)])
+        let flags: UInt8 = (haloMicrophoneEchoCancelling ? 0b011 : 0) | (haloMicrophoneQuiet ? 0b100 : 0)
+        if lc3 || flags != 0 { payload += [haloMicrophoneCodec.rawValue, flags] }
+        return payload
     }
 
     /// Sends raw PCM to Halo's speaker. Nothing plays until the glasses program
@@ -662,7 +713,14 @@ public final class BrilliantManager {
 
         switch BrilliantMessageType(rawValue: type) {
         case .appReady:
-            firmwareVersion = String(data: payload.dropFirst(), encoding: .utf8)
+            // Protocol 2 and later: [protocol][capabilities][version]. Protocol 1: [protocol][version].
+            if let version = payload.first, version >= 2, payload.count >= 2 {
+                capabilities = HaloCapabilities(rawValue: payload[payload.startIndex + 1])
+                firmwareVersion = String(data: payload.dropFirst(2), encoding: .utf8)
+            } else {
+                capabilities = []
+                firmwareVersion = String(data: payload.dropFirst(), encoding: .utf8)
+            }
             logEvent("Halo firmware \(firmwareVersion ?? "unknown")")
             finishReady(.success(()))
 
@@ -671,6 +729,11 @@ public final class BrilliantManager {
 
         case .audioDataNonFinal, .audioDataFinal:
             if !payload.isEmpty { onAudioData?(payload) }
+            if type == BrilliantMessageType.audioDataFinal.rawValue { micDecoder.reset() }
+
+        case .audioLC3:
+            let pcm = micDecoder.decode(packet: payload)
+            if !pcm.isEmpty { onAudioData?(pcm) }
 
         case .photoData:
             photo.append(payload)

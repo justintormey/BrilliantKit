@@ -13,6 +13,7 @@ final class FakeTransport: GlassesTransport {
     var links = true
     var storedStamp: String?
     var linked = false
+    var ready: [UInt8] = [0x01, 0x0a, 1] + Array("0.8.33".utf8)
 
     func startDiscovery() { inRange.forEach { onEvent?(.discovered($0)) } }
     func stopDiscovery() {}
@@ -38,7 +39,7 @@ final class FakeTransport: GlassesTransport {
         let command = String(decoding: data, as: UTF8.self)
         XCTAssertFalse(command.contains("\n"))
         if command.contains("require(") {
-            if sendsReady { reply([0x01, 0x0a, 1] + Array("0.8.33".utf8)) }
+            if sendsReady { reply(ready) }
         } else if answersCommands {
             let mismatch = command.contains("print(s==") && !(storedStamp.map(command.contains) ?? false)
             reply(Array((mismatch ? "1\n" : "0\n").utf8))
@@ -47,6 +48,9 @@ final class FakeTransport: GlassesTransport {
 
     func reply(_ bytes: [UInt8]) { onEvent?(.received(Data(bytes))) }
     func count(of type: UInt8) -> Int { written.filter { $0.count > 1 && $0[0] == 1 && $0[1] == type }.count }
+    func payloads(of type: UInt8) -> [[UInt8]] {
+        written.filter { $0.count > 3 && $0[0] == 1 && $0[1] == type }.map { Array($0.dropFirst(4)) }
+    }
 }
 
 @MainActor
@@ -202,5 +206,81 @@ final class GlassesManagerTests: XCTestCase {
         XCTAssertEqual(Array(packets[0][2..<4]), [3, 0xE8])
         XCTAssertEqual(packets[0].dropFirst(4) + packets.dropFirst().flatMap { $0.dropFirst(2) }, payload)
         XCTAssertEqual(try BrilliantManager.packets(.buttonSeen, Data(), maxWrite: 182), [Data([1, 0x22, 0, 0])])
+    }
+
+    func testCapabilitiesComeWithTheProgram() async {
+        fake.inRange = [a]
+        fake.ready = [0x01, 0x0a, 2, 0x3F] + Array("0.8.35".utf8)
+        let manager = manager()
+        await manager.connectAndPrepare()
+        XCTAssertEqual(manager.connectionState, .ready)
+        XCTAssertEqual(manager.firmwareVersion, "0.8.35")
+        XCTAssertEqual(manager.capabilities, [.speaker, .echoCancelling, .soundWake, .standby, .displayPan, .chargingReport])
+        fake.drop()
+        XCTAssertEqual(manager.capabilities, [])
+
+        fake.ready = [0x01, 0x0a, 2, 0x02] + Array("0.8.34".utf8)
+        await until { manager.connectionState == .ready }
+        XCTAssertEqual(manager.capabilities, .echoCancelling)
+        XCTAssertEqual(manager.firmwareVersion, "0.8.34")
+    }
+
+    func testMicrophoneMessageCarriesTheCodec() async throws {
+        fake.inRange = [a]
+        let manager = manager()
+        await manager.connectAndPrepare()
+
+        // Defaults: the two-byte PCM message, byte for byte what older apps sent.
+        try await manager.setMicrophoneEnabled(true)
+        manager.haloMicrophoneRate = 16000
+        try await manager.setMicrophoneEnabled(false)
+        XCTAssertEqual(manager.microphoneRate, 16000)
+
+        manager.haloMicrophoneRate = 8000
+        manager.haloMicrophoneCodec = .lc3
+        manager.haloMicrophoneEchoCancelling = true
+        XCTAssertEqual(manager.microphoneRate, 16000, "LC3 is always 16 kHz")
+        try await manager.setMicrophoneEnabled(true)
+        manager.haloMicrophoneQuiet = true
+        try await manager.setMicrophoneEnabled(true)
+        manager.haloMicrophoneEchoCancelling = false
+        manager.haloMicrophoneQuiet = false
+        try await manager.setMicrophoneEnabled(true)
+        manager.haloMicrophoneCodec = .pcm
+        manager.haloMicrophoneQuiet = true
+        try await manager.setMicrophoneEnabled(true)
+
+        XCTAssertEqual(fake.payloads(of: 0x30), [
+            [1, 8], [0, 16],
+            [1, 16, 1, 0b011], [1, 16, 1, 0b111], [1, 16, 1, 0],
+            [1, 8, 0, 0b100],
+        ])
+    }
+
+    func testLC3MicrophonePacketsReachTheAppAsPCM() async throws {
+        fake.inRange = [a]
+        let manager = manager()
+        var heard: [Data] = []
+        manager.onAudioData = { heard.append($0) }
+        await manager.connectAndPrepare()
+        manager.haloMicrophoneCodec = .lc3
+        try await manager.setMicrophoneEnabled(true)
+
+        let encoder = try LC3Encoder()
+        let frame = Data(try encoder.encode([Int16](repeating: 0, count: 160)))
+        fake.reply([1, 0x11, 0] + Array(frame))
+        fake.reply([1, 0x11, 1] + Array(frame + frame + frame))
+        XCTAssertEqual(heard.map(\.count), [320, 960])
+        // Packet 2 was lost: its 3 frames are concealed ahead of packet 3.
+        fake.reply([1, 0x11, 3] + Array(frame))
+        XCTAssertEqual(heard.last?.count, (3 + 1) * 320)
+
+        // The microphone stops; a new stream starts its count again with no gap.
+        fake.reply([1, 0x06])
+        fake.reply([1, 0x11, 0] + Array(frame))
+        XCTAssertEqual(heard.last?.count, 320)
+        // PCM still passes straight through.
+        fake.reply([1, 0x05, 1, 2, 3, 4])
+        XCTAssertEqual(heard.last, Data([1, 2, 3, 4]))
     }
 }

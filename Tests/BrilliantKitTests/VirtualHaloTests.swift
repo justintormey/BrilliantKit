@@ -94,6 +94,14 @@ final class VirtualHaloTests: XCTestCase {
         XCTAssertTrue(session.isConnected)
     }
 
+    /// A tone as the glasses' LC3 microphone sends it: `frames` × 10 ms, 40 bytes a frame.
+    private func lc3Sound(frames: Int, amplitude: Double = 6000) throws -> (lc3: Data, pcm: [Int16]) {
+        let encoder = try LC3Encoder()
+        let pcm = (0..<frames * 160).map { Int16(amplitude * sin(2 * Double.pi * 440 * Double($0) / 16_000)) }
+        let lc3 = try stride(from: 0, to: pcm.count, by: 160).map { Data(try encoder.encode(Array(pcm[$0..<$0 + 160]))) }
+        return (lc3.reduce(Data(), +), pcm)
+    }
+
     func testTwoVirtualPairsAreOffered() async {
         await manager.connectAndPrepare()
         XCTAssertEqual(manager.connectionState, .choosing)
@@ -110,7 +118,7 @@ final class VirtualHaloTests: XCTestCase {
         try await until("LISTENING on the lens") { (try await self.halo(["lens": true])["rows"] as? [Int]) == [32] }
         try await saveLens("1-listening")
 
-        let sound = Data(repeating: 7, count: 32000)
+        let sound = try lc3Sound(frames: 100).lc3   // 1 s: 32,000 bytes of PCM once decoded
         _ = try await halo(["mic": sound.base64EncodedString()])
         try await until("sound reached Gemini") { (try await self.gemini(["log": true])["audio_bytes"] as? Int) == 32000 }
 
@@ -290,7 +298,7 @@ final class VirtualHaloTests: XCTestCase {
         _ = try await gemini(["refuse": "wait"])
         _ = try await gemini(["close": true])
         try await until("Gemini gone") { !self.session.isConnected }
-        _ = try await halo(["mic": Data(repeating: 7, count: 32000).base64EncodedString()])
+        _ = try await halo(["mic": try lc3Sound(frames: 100).lc3.base64EncodedString()])
         try await Task.sleep(for: .milliseconds(700))
         session.toggleMicrophone()
         _ = try await gemini(["refuse": ""])
@@ -350,5 +358,31 @@ final class VirtualHaloTests: XCTestCase {
         try await saveLens("4-refused")
         _ = try await gemini(["refuse": ""])
         try await startTalking()
+    }
+
+    func testLC3MicrophoneReachesGemini() async throws {
+        await connect()
+        XCTAssertTrue(manager.capabilities.contains(.echoCancelling))
+        try await startTalking()
+        try await until("microphone on") { (try await self.halo(["state": true])["mic"] as? Bool) == true }
+        let state = try await halo(["state": true])
+        XCTAssertEqual(state["encoder"] as? String, "lc3")
+        XCTAssertEqual(state["aec"] as? Bool, true)
+        XCTAssertEqual(state["voice"] as? Bool, true)
+
+        let sound = try lc3Sound(frames: 100)
+        XCTAssertEqual(sound.lc3.count, 4000, "an eighth of the PCM")
+        _ = try await halo(["mic": sound.lc3.base64EncodedString()])
+        try await until("sound reached Gemini") {
+            (try await self.gemini(["log": true])["audio_bytes"] as? Int ?? 0) >= 32000 - 640
+        }
+        try await Task.sleep(for: .milliseconds(500))
+        let log = try await gemini(["log": true])
+        let bytes = log["audio_bytes"] as? Int ?? 0
+        XCTAssertEqual(Double(bytes), 32000, accuracy: 640)
+        let energy = (log["audio_energy"] as? NSNumber)?.doubleValue ?? 0
+        let heard = (energy / Double(bytes / 2)).squareRoot()
+        let said = (sound.pcm.reduce(0.0) { $0 + Double($1) * Double($1) } / Double(sound.pcm.count)).squareRoot()
+        XCTAssertEqual(20 * log10(heard / said), 0, accuracy: 3, "heard \(heard) RMS, said \(said)")
     }
 }
