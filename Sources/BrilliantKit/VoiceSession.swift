@@ -356,7 +356,10 @@ public final class VoiceSession {
         guard isActive, isListening else { return }
         // The glasses would hear the reply from the iPhone's speaker and answer it.
         // Their own speaker is cancelled by the glasses, so the user can talk over it.
-        if isSpeaking, replyRoute == .phone, audio.isLoud, !audio.cancelsEcho { return }
+        if ReplyRoute.holdsMicrophone(
+            route: replyRoute, isSpeaking: isSpeaking, phonePlaying: audio.isPlaying,
+            phoneIsLoud: audio.isLoud, phoneCancelsEcho: audio.cancelsEcho
+        ) { return }
         guard isConnected else {
             unsentAudio.append(pcm)
             if unsentAudio.count > unsentLimit {
@@ -413,11 +416,14 @@ public final class VoiceSession {
         replyIsArriving = true
         while let chunk = gemini.getResponseAudioChunk() {
             guard !isHushed, config?.speaksReplies == true else { continue }
-            if replyRoute == .glasses, let glasses, glasses.speaker.isArmed {
+            if let glasses, ReplyRoute.chunkTarget(
+                route: replyRoute, speakerArmed: glasses.speaker.isArmed, phonePlaying: audio.isPlaying
+            ) == .glasses {
                 glasses.speaker.play(chunk)
                 isSpeaking = glasses.speaker.isSpeaking
             } else if audio.isRunning {
-                // Also while the glasses are away or their speaker is opening again.
+                // Also while the glasses are away or their speaker is opening again,
+                // and until the iPhone has played what it already holds.
                 audio.play(chunk)
                 isSpeaking = audio.isPlaying
             }

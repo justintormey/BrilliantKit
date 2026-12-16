@@ -651,7 +651,8 @@ public final class BrilliantManager {
             guard photoWaiter == nil else { throw BrilliantError.busy }
         }
         // The glasses' own photo tone cannot play while their speaker stream is open.
-        if speaker.isArmed { speaker.playCue(.photo) }
+        // Not while a reply is queued: the cue would play after it, long after the photo.
+        if speaker.isArmed, !speaker.isSpeaking { speaker.playCue(.photo) }
         let id = UUID()
         return try await withCheckedThrowingContinuation { continuation in
             photoWaiter = (id, continuation)

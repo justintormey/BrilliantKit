@@ -736,6 +736,18 @@ final class GlassesManagerTests: XCTestCase {
         await until({ self.fake.speakerWritten.count > 0 }, "the photo cue never went out")
     }
 
+    func testNoPhotoCueBehindAReply() async throws {
+        let manager = try await armed()
+        manager.speaker.play(reply(seconds: 4))
+        try await Task.sleep(for: .milliseconds(300))   // past the opening burst: one frame per tick
+        XCTAssertTrue(manager.speaker.isSpeaking)
+        // The cue (8 frames) would join the end of the queue and play seconds after the photo.
+        let before = manager.speaker.queuedFrames
+        Task { _ = try? await manager.takePhoto() }
+        await until({ self.fake.count(of: 0x0d) == 1 }, "no photo request")
+        XCTAssertLessThanOrEqual(manager.speaker.queuedFrames, before, "a photo cue was queued behind the reply")
+    }
+
     func testLensWaitsForASoundWriteAndOnlyTheLatestScreenIsDrawn() async throws {
         let manager = try await armed()
         manager.speaker.play(reply(seconds: 2))

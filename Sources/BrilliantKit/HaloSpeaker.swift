@@ -59,6 +59,8 @@ public final class HaloSpeaker {
     public var isSpeaking: Bool { pacer.isSpeechPlaying(at: .now) }
     /// The pacer is writing: sound is queued or the closing silence is going out.
     public var isTransmitting: Bool { pacer.isTransmitting }
+    /// Frames waiting here to go out.
+    var queuedFrames: Int { pacer.queuedFrames }
     /// The last frame of speech has played (estimated).
     public var onDrained: (() -> Void)?
     /// The link stopped taking sound, or the glasses could not start their speaker.
