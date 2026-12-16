@@ -1,6 +1,6 @@
 # Design notes
 
-Requirements for Halo are in [openspec/specs/halo-glasses](../openspec/specs/halo-glasses/spec.md). Where Brilliant's documentation and the firmware source disagree, the source wins. Halo facts here were read from firmware 0.8.33.
+Requirements for Halo are in [openspec/specs/halo-glasses](../openspec/specs/halo-glasses/spec.md). Where Brilliant's documentation and the firmware source disagree, the source wins. Halo facts here were read from firmware 0.8.35, the version the kit is tested with; `HaloFirmware.recommended` says so to the user when the glasses report an older one.
 
 ## Shape
 
@@ -17,9 +17,15 @@ Requirements for Halo are in [openspec/specs/halo-glasses](../openspec/specs/hal
 - `require` on Halo loads and runs the file every time; it does not cache.
 - A break (0x03) raises "interrupted" once, in the innermost `pcall`, so every `pcall` has to hand it on.
 - Button and tap codes are defined by `halo_app.lua`, not by the firmware. They arrive as message type `0x09`; see `BrilliantButtonEvent`.
-- Halo starts with its display in power save. It has no second buffer, so `show()` does nothing there.
-- Speaker audio is raw PCM or LC3 on `7a230005` with no header. The glasses program does not start the speaker yet.
-- Holding the button for 2 seconds turns the glasses off.
+- Halo starts with its display in power save from a cold boot. It has no second buffer, so `show()` does nothing there. After a VM restart (every connect's break and reset) the display keeps whatever the previous program left, so `halo_app.lua` blanks the lens and turns power save on at boot.
+- Speaker audio is raw PCM or LC3 on `7a230005` with no header, and the link must be paired. The glasses hold it in an 8 KB ring; a write that does not fit is rejected whole (silently, with write-without-response). Audio sent before `frame.speaker.start` plays once the stream starts, and `stop` flushes the ring. Any write wakes the glasses from standby.
+- Releasing the button at the 2-second blip puts Halo into deep sleep. Holding on reaches the pairing window at 5 seconds and ship mode at 15 seconds (when not charging).
+- Since 0.8.34, `frame.sound.play_async` returns "speaker is busy" while a speaker stream is open, so a chime cannot play over a reply; the phone plays cues through the stream instead.
+- `frame.sleep()` and `frame.sleep(0)` mean deep sleep, and the glasses reboot on wake. The program only passes literal constants to `frame.sleep`.
+- Stop the microphone before `frame.standby`; leaving it running leaks its buffers.
+- `aad_callback` without a threshold or silent period uses the values saved last time, not 90 dB and 1000 ms, so the program always passes both.
+- The program speaks protocol 2: READY is `[2][capabilities][firmware version]`. A READY from an older program makes the kit upload the current one again. Features are detected from the capability bits, not the version.
+- A message longer than one write is split; on Halo each further packet is `[0x01][0x7F][type][bytes]`, so it can never look like a first packet, and `0x7E` drops a half-built message. A write refused because the glasses are busy (ATT error 17) is retried a few times before it fails.
 
 ## Photos and Gemini
 
@@ -41,3 +47,26 @@ Measured against the real service on 2026-12-04, with `gemini-4-live`:
 `haloMicrophoneRate` defaults to 8000 for apps that convert the sound themselves. `VoiceSession` asks for 16000, which is what Gemini takes.
 
 `haloMicrophoneCodec` defaults to PCM. With `.lc3` the glasses send 16 kHz LC3 (10 ms frames, 32 kbps, 40 bytes a frame) as `[0x11][sequence][whole frames]`, an eighth of the PCM bytes, and the kit decodes it back to 16 kHz PCM before `onAudioData`. A gap in the sequence is filled with up to 300 ms of the codec's concealment. `VoiceSession` uses LC3 with the echo canceller on when the glasses' READY message reports one (capabilities bit 1), and PCM otherwise.
+
+## Replies on the glasses
+
+With `VoiceSessionConfig.replyOutput = .automatic` (the default), replies play from Halo's own speaker when the glasses report a speaker and an echo canceller (capabilities bits 0 and 1); otherwise, or when the speaker fails, they play on the iPhone.
+
+- The speaker is opened once per conversation and closed at its end or at standby. Between replies the firmware plays silence, which keeps the echo canceller's reference steady.
+- Gemini's 24 kHz sound is resampled to 16 kHz with `AVAudioConverter` and encoded as LC3 (10 ms, 32 kbps, 40 bytes a frame).
+- A 10 ms main-actor timer drives `SpeakerPacer`: once a reply has 500 ms queued on the phone (or after 700 ms), it keeps 10 frames (100 ms) ahead in the glasses' ring and never more than 30, because the amplifier has only four buffers and plays silence when the ring runs dry.
+- The microphone stays on while the glasses speak, with the firmware's echo canceller, and Gemini's own voice detection interrupts the reply. Hush and `interrupted` flush the glasses' ring; the program acknowledges a flush before new audio is sent.
+- The microphone starts first, without its start tone, so no words are lost while the speaker opens; the listening cue then plays through the speaker stream.
+- A `look` photo waits up to 2.5 seconds for a pause in the reply. A double-press photo does not wait.
+
+## Standby
+
+- `standbyPolicy` sends the glasses an idle policy, and the glasses run it themselves, so it works with the phone locked and the app suspended. While a conversation runs, `keepsAwake` turns it off.
+- In standby the glasses wake on the button, on a voice (with `soundWake`, above 85 dB, never while charging) or on any write. Every 15 seconds they wake briefly and send a heartbeat (`0xFE 00`) and, every 2 minutes or when charging changes, the battery.
+- With `listenOnWake` the glasses start the microphone on waking, with its tone, and stop it themselves after 5 seconds unless the app takes it. The words that woke them are not caught: the microphone starts after the wake.
+- When the link drops for 10 seconds with nothing running, the glasses go to standby on their own. This is the one power behavior apps do not opt into.
+- Before writing to glasses in standby the kit sends WAKE (`0x33`) and waits up to 1.5 seconds for the keepalive, because a waking write may be consumed rather than delivered.
+
+## Text position
+
+`displayPan` moves the picture on the lens, -50 to 50 each way. The glasses save it, so the program writes it only when it changes, and the kit sends it again after each connect.

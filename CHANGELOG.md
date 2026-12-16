@@ -2,6 +2,25 @@
 
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [0.8.0] - 2026-12-16
+
+Halo speaker, compressed microphone and standby. Tested in Brilliant's emulator only; not yet run on real glasses.
+
+- New: replies play from Halo's own speaker when the glasses can cancel their echo (`VoiceSessionConfig.replyOutput`, `.automatic` by default), paced in real time, with the iPhone as the fallback when the speaker fails or the link drops. `.phone` keeps them on the iPhone.
+- New: talking over a reply on the glasses interrupts it, through the glasses' echo canceller. Hush silences the glasses at once.
+- New: `haloMicrophoneCodec = .lc3` sends the microphone compressed (16 kHz LC3, an eighth of the bytes). `VoiceSession` uses it when the glasses can cancel their echo. Other apps keep plain PCM at the rate they ask for.
+- New: standby. `standbyPolicy` lets the glasses sleep after an idle time and wake on the button or a voice, even with the phone locked; `enterStandby()`, `onWake`, `powerState`, `keepsAwake`. `VoiceSessionConfig.endsWithoutSpeechAfter` ends a conversation quietly (`.noSpeech`) when nobody speaks.
+- New: the glasses go to standby by themselves 10 seconds after the link drops with nothing running.
+- New: battery every 2 minutes and charging (`isCharging`, a bolt in `GlassesStatusSection` and the pill), heartbeats in standby.
+- New: the kit reads the firmware version; `firmwareAdvice` (shown in `GlassesStatusSection`) says to update when it is older than 0.8.35. `capabilities` lists what the glasses can do.
+- New: `displayPan` moves the text on the lens, written to the glasses only when it changes.
+- New: messages longer than one Bluetooth write; writes refused while the glasses are busy are retried; the lens is woken again when it does not wake after standby.
+- Changed: a `look` photo waits for a pause in the reply (up to 2.5 seconds). A double-press photo still does not wait.
+- Changed: the glasses program speaks protocol 2 (`READY` carries capabilities and the firmware version); an older program left on the glasses is replaced.
+- Changed (breaking): `BrilliantMessageType` has new cases, so an exhaustive `switch` on it needs a `default`. `GlassesTransport` has two new requirements, with default implementations.
+- Fix: the lens no longer stays lit from the last program after a reconnect.
+- Vendors Google's liblc3 (Apache-2.0) as `CLC3`; see THIRD_PARTY_NOTICES.md.
+
 ## [0.7.5] - 2026-12-04
 
 - New: `VoiceSessionConfig.searchesWeb` lets Gemini use Google Search when an answer needs current facts. Off unless the app asks.

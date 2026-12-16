@@ -104,6 +104,17 @@ public struct GlassesStatusSection: View {
                     .foregroundStyle(.orange)
             }
 
+            if let firmware = glasses.firmwareVersion, glasses.isHalo {
+                Text("Firmware \(firmware)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            if let advice = glasses.firmwareAdvice {
+                Text(advice)
+                    .font(.footnote)
+                    .foregroundStyle(.orange)
+            }
+
             if glasses.connectionState == .choosing || (glasses.connectionState == .scanning && glasses.nearby.count > 1) {
                 ForEach(glasses.nearby) { pair in
                     Button { glasses.choose(pair) } label: {

@@ -6,10 +6,11 @@ Unofficial. Not affiliated with or endorsed by Brilliant Labs or Google; product
 
 ## Status
 
-Version 0.7.5. It passes its tests in Brilliant's Halo emulator, and has held conversations with the real Gemini service, photos included, through that virtual Halo. **It has not yet run on a real Halo.** The API may change before 1.0.
+Version 0.8.0. It passes its tests in Brilliant's Halo emulator, and has held conversations with the real Gemini service, photos included, through that virtual Halo. **It has not yet run on a real Halo**, so the speaker, echo cancelling, standby and sound wake added in 0.8.0 are tested only in the emulator. The API may change before 1.0.
 
-- With glasses on and replies playing from the iPhone's loudspeaker, you cannot talk over a reply, because the glasses would hear it too. Headphones avoid this.
-- Not working yet: sound through Halo's own speakers (replies play through the iPhone), and drawing bitmaps on Halo.
+- Replies play from Halo's own speaker when the glasses can cancel their echo, so you can talk over a reply. Otherwise they play on the iPhone, and with its loudspeaker you cannot talk over a reply, because the glasses would hear it too. Headphones avoid this.
+- The glasses can sleep when idle and wake on the button or a voice (`standbyPolicy`, `enterStandby`, `onWake`), and report battery and charging.
+- Not working yet: drawing bitmaps on Halo.
 - Frame: the code is here but untested since 0.7.0, and your app must supply six Lua files that are not included: `data.min`, `battery.min`, `camera.min`, `code.min`, `plain_text.min` and `frame_app.min`. They are CitizenOneX's work: `frame_app.min` is in [frame_realtime_gemini_voicevision](https://github.com/brilliantlabsAR/frame_realtime_gemini_voicevision), the rest in the Flutter package [frame_msg](https://pub.dev/packages/frame_msg).
 
 ## Use it
@@ -17,7 +18,7 @@ Version 0.7.5. It passes its tests in Brilliant's Halo emulator, and has held co
 iOS 17 or newer, Xcode 16 or newer.
 
 ```swift
-.package(url: "https://github.com/justintormey/BrilliantKit", from: "0.7.5")
+.package(url: "https://github.com/justintormey/BrilliantKit", from: "0.8.0")
 ```
 
 Your app's Info.plist needs `NSBluetoothAlwaysUsageDescription` and `NSMicrophoneUsageDescription`; iOS stops the app without them. To keep working with the phone locked, add the background modes `audio` and `bluetooth-central`.
@@ -57,6 +58,8 @@ struct TalkView: View {
 | `GeminiRealtimeClient` | Client for the Gemini Live API, with tools and reconnects. |
 | `LensLayout`, `LensPager` | Fit text to Halo's round screen and reveal it at reading speed. |
 | `GlassesStatusSection`, `GlassesStatusPill` | Ready-made SwiftUI for connecting and status. |
+| `HaloSpeaker` | Plays replies through Halo's own speaker, paced in real time. `VoiceSession` uses it for you. |
+| `HaloStandbyPolicy`, `HaloPan` | When the glasses sleep and how they wake; where the text sits on the lens. |
 | `AudioUpsampler` | Converts PCM between 8, 16 and 24 kHz. |
 
 The default model is `gemini-4-live`. `VoiceSessionConfig.model` sets another, but avoid `gemini-2.5-flash-native-audio`: asked to look at something, it ignores the photo and makes up an answer.
@@ -65,9 +68,15 @@ The default model is `gemini-4-live`. `VoiceSessionConfig.model` sets another, b
 
 Set `searchesWeb: true` in `VoiceSessionConfig` and Gemini looks things up when an answer needs current facts. Google's terms then require your app to show the HTML from `session.onSearchSuggestions`, unchanged, with the answer. Google [charges for searches](https://ai.google.dev/gemini-api/docs/pricing) past a free monthly allowance.
 
+## Firmware
+
+BrilliantKit is tested with Halo firmware 0.8.35. Older firmware still works, with a warning: `BrilliantManager.firmwareAdvice` (shown by `GlassesStatusSection`) tells the user to update.
+
+To update, open Brilliant's Noa app and update the glasses there. Then, in Noa, forget the glasses and close Noa: glasses talk to one app at a time. If Noa's own program still answers when your app connects, `GlassesStatusSection` offers "Remove the Other App's Startup Program".
+
 ## Privacy and keys
 
-During a conversation, `VoiceSession` sends microphone sound, photos and your instructions to Google. Outside one it sends nothing. Tell your users, and read [Google's Gemini API terms](https://ai.google.dev/gemini-api/terms): on the free tier people at Google may read what is sent, and there are rules about age and region.
+During a conversation, `VoiceSession` sends microphone sound, photos and your instructions to Google. Outside one it sends nothing. With sound wake on, a loud enough voice wakes the glasses and starts their microphone, with its tone; the glasses stop it themselves after 5 seconds unless the app starts a conversation. Tell your users, and read [Google's Gemini API terms](https://ai.google.dev/gemini-api/terms): on the free tier people at Google may read what is sent, and there are rules about age and region.
 
 Never build a key into an app. Let each user enter their own and keep it in the Keychain. Google's short-lived tokens are not supported yet.
 
