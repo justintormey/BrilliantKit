@@ -11,12 +11,17 @@
       {"display_wake_fail": n}       the next n tries to wake the lens fail
       {"drop": true}                 cut the link
       {"lens": true}                 reply: what is lit, and a PNG
-      {"state": true}                reply: microphone and camera on or off, and the
-                                     microphone's encoder, aec, voice and gain
+      {"state": true}                reply: microphone, camera and speaker on or off,
+                                     and the microphone's encoder, aec, voice and gain
+      {"speaker": true}              reply: the speaker stream: "streaming", its "config",
+                                     every frame played ("received", base64), the size of
+                                     every write ("writes") and the firmware "stats"
+      {"speaker_reset": true}        forget the played frames and write sizes
 
 It copies the firmware's command line: one write is one line, split again on
-any newline inside it, and 0x03 interrupts. It does not copy radio timing,
-pairing or memory limits.
+any newline inside it, and 0x03 interrupts. Messages of kind 1 are writes to the
+speaker's audio characteristic. It does not copy radio timing, pairing or
+memory limits.
 """
 import base64
 import io
@@ -107,8 +112,16 @@ class Glasses:
             self.emu.fail_display_wake(int(command["display_wake_fail"]))
         if "drop" in command and self.client:
             self.client.shutdown(socket.SHUT_RDWR)
+        if "speaker_reset" in command:
+            self.emu._speaker.reset_capture()
+        if "speaker" in command:
+            speaker = self.emu._speaker
+            return {"streaming": speaker._streaming, "config": speaker.config,
+                    "received": base64.b64encode(bytes(speaker.received)).decode(),
+                    "writes": list(speaker.writes), "stats": speaker.counters()}
         if "state" in command:
             return {"mic": self.emu._microphone._streaming, "camera": self.emu._camera._active,
+                    "speaker": self.emu._speaker._streaming,
                     "running": self.emu.is_running(), **self.emu._microphone.state()}
         if "lens" in command:
             picture = self.emu.get_framebuffer().convert("RGB")
@@ -155,6 +168,8 @@ def serve(port):
                     body = read(self.request, length)
                     if body[0] == 0:
                         glasses.write(body[1:])
+                    elif body[0] == 1:
+                        glasses.emu.speaker_ble(body[1:])
             except (ConnectionError, OSError):
                 log.info("phone gone")
             finally:

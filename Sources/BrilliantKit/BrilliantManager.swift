@@ -49,10 +49,12 @@ public enum BrilliantMessageType: UInt8, Sendable {
     case batteryStatus = 0x0c
     case cameraCapture = 0x0d
     case notice = 0x0e            // halo_app.lua reports a fault: [code][text]
+    case speakerStats = 0x0f      // Halo only: 5 x UInt32 big-endian, the answer to a flush or stats request
     case audioLC3 = 0x11          // Halo only: [sequence][LC3 frames, 40 bytes each]
     case lensRows = 0x21          // Halo only: a whole screen of text
     case buttonSeen = 0x22        // Halo only: the phone is handling the press
     case microphoneControl = 0x30
+    case speakerControl = 0x31    // Halo only: [op][volume][gain][budget]; op 0 stop, 1 start, 2 flush, 3 stats
     case resetPartial = 0x7e      // Halo only: [type], drop a half-built message of that type
     /// Not a message: Halo continuation packets are `[0x01][0x7F][type][more payload]`.
     case continuation = 0x7f
@@ -164,6 +166,9 @@ public final class BrilliantManager {
     public var onMicrophoneLost: ((String) -> Void)?
     public var onEvent: ((String) -> Void)?
 
+    /// Halo's speaker, for replies played on the glasses.
+    public let speaker: HaloSpeaker
+
     public static let pairingHelp = """
     The glasses refused this phone. Hold their button for 5 seconds until it chimes, then try again. \
     If that fails, open Settings > Bluetooth, tap the i beside the glasses and choose Forget This Device.
@@ -213,11 +218,20 @@ public final class BrilliantManager {
         self.defaults = defaults
         let transport = transport ?? BluetoothTransport(restoreIdentifier: restoreIdentifier)
         self.transport = transport
+        speaker = HaloSpeaker(transport: transport)
         if let id = defaults.string(forKey: Self.chosenIDKey).flatMap(UUID.init(uuidString:)) {
             chosen = DiscoveredGlasses(id: id, name: defaults.string(forKey: Self.chosenNameKey) ?? "Glasses")
         }
         transport.onEvent = { [weak self] in self?.handle($0) }
         (transport as? BluetoothTransport)?.onLog = { [weak self] in self?.logEvent($0) }
+        transport.onSpeakerRoom = { [weak self] in self?.speaker.roomAvailable() }
+        speaker.log = { [weak self] in self?.logEvent($0) }
+        speaker.sendControl = { [weak self] payload in
+            guard let self else { throw BrilliantError.notConnected }
+            guard self.connectionState == .ready else { throw BrilliantError.notReady }
+            guard self.isHalo else { throw BrilliantError.notSupported }
+            try await self.send(.speakerControl, payload)
+        }
     }
 
     // MARK: - Connecting
@@ -320,6 +334,7 @@ public final class BrilliantManager {
         batteryLevel = nil
         capabilities = []
         forgetMicrophoneStream()
+        speaker.linkDropped()
         lastRows = nil
         lensRetryTask?.cancel()
         lensRetryTask = nil
@@ -600,11 +615,14 @@ public final class BrilliantManager {
         return payload
     }
 
-    /// Sends raw PCM to Halo's speaker. Nothing plays until the glasses program
-    /// starts the speaker, which it does not do yet. No-op on Frame.
+    /// Sends raw bytes to Halo's speaker characteristic. Nothing plays unless the
+    /// glasses' speaker stream is running. No-op on Frame. Throws `busy` while
+    /// `speaker` is armed: raw bytes in the paced LC3 stream would garble it.
+    @available(*, deprecated, message: "Use speaker.play(_:), which encodes and paces the sound.")
     public func sendSpeakerAudio(_ pcm: Data) async throws {
         guard connectionState == .ready else { throw BrilliantError.notReady }
         guard isHalo else { return }
+        guard !speaker.isArmed else { throw BrilliantError.busy }
         var rest = pcm[...]
         while !rest.isEmpty {
             try await transport.writeSpeaker(Data(rest.prefix(transport.maxWriteLength)))
@@ -855,6 +873,9 @@ public final class BrilliantManager {
             let pcm = micDecoder.decode(packet: payload)
             if !pcm.isEmpty { onAudioData?(pcm) }
 
+        case .speakerStats:
+            speaker.received(stats: payload)
+
         case .photoData:
             photo.append(payload)
 
@@ -918,6 +939,8 @@ public final class BrilliantManager {
             problem = "The program on the glasses stopped."
             restarts += 1
             if restarts <= 3 { launch() }
+        case 4:
+            speaker.failed(text)
         case 5:
             retryLens()
         default: break
@@ -948,6 +971,8 @@ public enum BrilliantError: Error, LocalizedError {
     case photoFailed(String)
     /// The glasses' Bluetooth queue was full (ATT error 0x11) and stayed full.
     case glassesQueueFull
+    /// The glasses could not start their speaker.
+    case speakerFailed(String)
 
     public var errorDescription: String? {
         switch self {
@@ -964,6 +989,7 @@ public enum BrilliantError: Error, LocalizedError {
             return "The glasses program did not start." + (reason.map { " (\($0))" } ?? "")
         case .photoFailed(let reason): return "The photo failed: \(reason)."
         case .glassesQueueFull: return "The glasses are catching up."
+        case .speakerFailed(let reason): return "The glasses' speaker did not start: \(reason)."
         }
     }
 }

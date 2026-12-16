@@ -18,6 +18,7 @@ MIC_LC3 = 0x11
 BUTTON, READY, BATTERY, NOTICE = 9, 0x0A, 0x0C, 0x0E
 TAKE_PHOTO, SCREEN, BUTTON_SEEN, MIC = 0x0D, 0x21, 0x22, 0x30
 RESET_PARTIAL, CONT = 0x7E, 0x7F
+SPEAKER, SPEAKER_STATS = 0x31, 0x0F
 
 
 def message(kind, payload=b""):
@@ -501,3 +502,119 @@ def test_lens_power_save_at_boot(tmp_path):
     h = Halo(tmp_path, before_start=lit_by_the_last_program)
     assert h.emu._display._suspended is True
     h.emu.stop()
+
+
+# Speaker ----------------------------------------------------------------
+
+# [op][volume][gain][budget]: what Swift sends to arm the speaker
+SPEAKER_START = message(SPEAKER, bytes([1, 60, 3, 50]))
+
+
+def stats_of(packet):
+    names = ("ble_bytes", "ble_rejected_bytes", "frames_decoded", "frames_plc", "bytes_misaligned")
+    return dict(zip(names, struct.unpack(">5I", packet[1:])))
+
+
+def finish(h):
+    error = h.emu.get_error()
+    h.emu.stop()
+    assert error is None
+    assert not [n for n in h.sent(NOTICE) if n[1] == 3]
+    assert not [p for p in h.printed if "global" in p], h.printed
+
+
+def test_speaker_start_stop_flush(halo):
+    speaker = halo.emu._speaker
+    halo.send(SPEAKER_START)
+    assert until(lambda: speaker._streaming)
+    assert speaker.config == {"encoder": "lc3", "sample_rate": 16000, "channels": 1, "duration": 1000,
+                              "bitrate": 32000, "volume": 60, "gain": 3, "budget": 50}
+    frames = bytes(range(40)) * 30
+    halo.emu.speaker_ble(frames[:480])
+    halo.emu.speaker_ble(frames[480:])
+    assert until(lambda: bytes(speaker.received) == frames)  # played at 10 ms a frame
+    assert speaker.counters()["frames_decoded"] >= 30
+
+    halo.emu.speaker_ble(bytes(40) * 200)  # 8 s of sound, most of it still waiting
+    halo.send(message(SPEAKER, b"\x02"))  # flush: the ring is emptied and the phone told
+    assert until(lambda: halo.sent(SPEAKER_STATS))
+    assert speaker._streaming
+    assert speaker.counters()["ble_flushed_bytes"] > 4000
+    before = len(speaker.received)
+    time.sleep(0.2)
+    assert len(speaker.received) == before  # nothing left to play
+    stats = stats_of(halo.sent(SPEAKER_STATS)[0])
+    assert stats["ble_bytes"] == 1200 + 8000 and stats["ble_rejected_bytes"] == 0
+    assert stats["frames_decoded"] >= 30
+
+    halo.send(message(SPEAKER, b"\x03"))
+    assert until(lambda: len(halo.sent(SPEAKER_STATS)) == 2)
+    halo.send(message(SPEAKER, b"\x00"))
+    assert until(lambda: not speaker._streaming)
+    assert not [n for n in halo.sent(NOTICE) if n[1] == 4]
+
+
+def test_speaker_ring_refuses_what_does_not_fit(halo):
+    speaker = halo.emu._speaker
+    halo.emu.speaker_ble(bytes(40) * 100)  # kept although the stream has not started
+    for _ in range(5):
+        halo.emu.speaker_ble(bytes(40) * 25)
+    stats = speaker.counters()
+    assert stats["ble_rejected"] == 1 and stats["ble_rejected_bytes"] == 1000  # the fifth: 9000 > 8192
+    halo.send(SPEAKER_START)
+    assert until(lambda: len(speaker.received) == 8000, 5)
+
+
+def test_speaker_starts_even_right_after_a_tone(halo):
+    halo.send(message(MIC, b"\x01\x10"))  # plays a 150 ms tone, which holds the speaker
+    halo.send(SPEAKER_START)
+    assert until(lambda: halo.emu._speaker._streaming)
+    assert halo.emu._sound.tones == [7]
+    time.sleep(0.1)
+    assert not [n for n in halo.sent(NOTICE) if n[1] == 4]
+
+
+def test_no_tone_while_speaker_streams(halo):
+    halo.send(SPEAKER_START)
+    assert until(lambda: halo.emu._speaker._streaming)
+    halo.send(message(MIC, b"\x01\x10"))
+    halo.send(message(TAKE_PHOTO, b"\x02"))
+    assert until(lambda: halo.sent(PHOTO_END), 8)
+    assert halo.emu._microphone._streaming
+    assert halo.emu._sound.tones == []
+    halo.send(message(SPEAKER, b"\x00"))
+    assert until(lambda: not halo.emu._speaker._streaming)
+    halo.send(message(TAKE_PHOTO, b"\x02"))
+    assert until(lambda: halo.emu._sound.tones == [21])
+
+
+def test_phone_lost_stops_speaker(halo):
+    halo.send(SPEAKER_START)
+    assert until(lambda: halo.emu._speaker._streaming)
+    halo.emu.speaker_ble(bytes(40) * 100)
+    halo.emu.set_bluetooth_connected(False)
+    assert until(lambda: not halo.emu._speaker._streaming)
+    assert halo.emu._speaker.counters()["ring_bytes"] == 0
+
+
+def test_speaker_missing_gives_notice(tmp_path):
+    h = Halo(tmp_path, globals_lua="frame.speaker = nil")
+    assert h.sent(READY)[0][2] & 1 == 0
+    h.send(SPEAKER_START)
+    assert until(lambda: [n for n in h.sent(NOTICE) if n[1] == 4])
+    h.send(message(SPEAKER, b"\x02"))  # a flush is still answered
+    assert until(lambda: h.sent(SPEAKER_STATS))
+    assert stats_of(h.sent(SPEAKER_STATS)[0])["ble_bytes"] == 0
+    finish(h)
+
+
+def test_speaker_stats_answer_without_stats_function(tmp_path):
+    h = Halo(tmp_path, globals_lua="frame.speaker.stats = nil")
+    h.send(SPEAKER_START)
+    assert until(lambda: h.emu._speaker._streaming)
+    h.send(message(SPEAKER, b"\x02"))
+    assert until(lambda: h.sent(SPEAKER_STATS))
+    assert stats_of(h.sent(SPEAKER_STATS)[0]) == dict.fromkeys(
+        ("ble_bytes", "ble_rejected_bytes", "frames_decoded", "frames_plc", "bytes_misaligned"), 0)
+    assert h.emu._speaker._streaming
+    finish(h)

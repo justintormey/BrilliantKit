@@ -7,9 +7,17 @@ detail these tests need. Used by bridge.py and test_halo_app.py.
 - Sound: records the seed of every tone that played.
 - Display: `fail_display_wake(n)` makes the next n `power_save(false)` calls
   raise, as a panel that is slow to come back after standby can.
+- Speaker: `speaker_ble(data)` is a write to the audio characteristic. Like
+  firmware ble_lua.c, bytes go into an 8192-byte ring (kept even before
+  start()); a write that does not fit is refused whole. While an LC3 stream
+  runs, a thread plays one frame per 10 ms out of the ring into
+  `speaker_received`; an empty ring plays a silence block. stop() empties the
+  ring. stats() reports these counters.
 """
 from __future__ import annotations
 
+import threading
+import time
 from typing import Any
 
 from halo_emulator import HaloEmulator
@@ -17,6 +25,9 @@ from halo_emulator.display import DisplayBuffer
 from halo_emulator.stubs._lua import opt_integer
 from halo_emulator.stubs.microphone import MicrophoneStub
 from halo_emulator.stubs.sound import SoundStub
+from halo_emulator.stubs.speaker import SpeakerStub
+
+SPEAKER_RING = 8192  # bytes, CONFIG_HALO_SPEAKER_BLE_RING_SIZE
 
 
 class ExtMicrophoneStub(MicrophoneStub):
@@ -65,6 +76,81 @@ class ExtDisplayBuffer(DisplayBuffer):
         return super().power_save(enable)
 
 
+class ExtSpeakerStub(SpeakerStub):
+    def __init__(self) -> None:
+        super().__init__()
+        self._lock = threading.Lock()
+        self._ring = bytearray()
+        self._player: threading.Thread | None = None
+        self.config: dict = {}
+        self.received = bytearray()  # every frame played, in order
+        self.writes: list[int] = []  # the size of every write, refused ones too
+
+    def speaker_ble(self, data: bytes) -> None:
+        """One write to the audio characteristic."""
+        with self._lock:
+            self.writes.append(len(data))
+            if len(self._ring) + len(data) > SPEAKER_RING:
+                self._stats["ble_rejected"] += 1
+                self._stats["ble_rejected_bytes"] += len(data)
+                return
+            self._ring += data
+            self._stats["ble_writes"] += 1
+            self._stats["ble_bytes"] += len(data)
+            self._stats["ring_bytes"] = len(self._ring)
+            self._stats["ring_peak"] = max(self._stats["ring_peak"], len(self._ring))
+
+    def start(self, cfg: Any = None) -> None:
+        super().start(cfg)
+        self.config = {key: cfg[key] for key in
+                       ("encoder", "sample_rate", "channels", "duration", "bitrate", "volume", "gain", "budget")}
+        if self._use_lc3 and (self._player is None or not self._player.is_alive()):
+            self._player = threading.Thread(target=self._play, daemon=True)
+            self._player.start()
+
+    def _play(self) -> None:
+        """Plays one frame per 10 ms for as long as the stream runs."""
+        started, played = time.monotonic(), 0
+        while self._streaming:
+            due = int((time.monotonic() - started) / 0.01)
+            with self._lock:
+                size = self._lc3_frame_bytes * self._channels
+                while played < due and self._streaming and size:
+                    played += 1
+                    if len(self._ring) >= size:
+                        self.received += self._ring[:size]
+                        del self._ring[:size]
+                        self._stats["frames_decoded"] += 1
+                    else:
+                        self._stats["silence_blocks"] += 1
+                self._stats["ring_bytes"] = len(self._ring)
+            time.sleep(0.002)
+
+    def stop(self) -> None:
+        with self._lock:
+            if self._streaming:
+                self._stats["ble_flushed_bytes"] += len(self._ring)
+                self._ring.clear()
+                self._stats["ring_bytes"] = 0
+            super().stop()
+
+    def drop_link(self) -> None:
+        """The firmware empties the ring when the phone disconnects."""
+        with self._lock:
+            self._ring.clear()
+            self._stats["ring_bytes"] = 0
+
+    def reset_capture(self) -> None:
+        with self._lock:
+            self.received.clear()
+            self.writes.clear()
+
+    def counters(self) -> dict:
+        with self._lock:
+            return {key: value - self._stats_base.get(key, 0) if key not in ("ring_bytes", "ring_peak") else value
+                    for key, value in self._stats.items()}
+
+
 class ExtHaloEmulator(HaloEmulator):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -72,6 +158,16 @@ class ExtHaloEmulator(HaloEmulator):
         self._microphone = ExtMicrophoneStub()
         self._sound = ExtSoundStub(self._stop_event)
         self._display = ExtDisplayBuffer()
+        self._speaker = ExtSpeakerStub()
+
+    def speaker_ble(self, data: bytes) -> None:
+        """A write to the audio characteristic (7a230005)."""
+        self._speaker.speaker_ble(data)
+
+    def set_bluetooth_connected(self, connected: bool = True) -> None:
+        if not connected:
+            self._speaker.drop_link()
+        super().set_bluetooth_connected(connected)
 
     def fail_display_wake(self, count: int) -> None:
         """The next `count` calls to power_save(false) raise."""

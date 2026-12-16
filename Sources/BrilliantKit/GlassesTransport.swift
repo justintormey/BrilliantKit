@@ -42,4 +42,22 @@ public protocol GlassesTransport: AnyObject {
     func write(_ data: Data, acknowledged: Bool) async throws
     /// Raw sound for Halo's speaker.
     func writeSpeaker(_ data: Data) async throws
+
+    /// A speaker write could go out now without waiting.
+    var canWriteSpeaker: Bool { get }
+    /// Writes to Halo's speaker at once, without a response, in call order.
+    /// Only call it when `canWriteSpeaker` is true; otherwise the write may be lost.
+    func writeSpeakerNow(_ data: Data)
+    /// Called when there is room for speaker writes again.
+    var onSpeakerRoom: (() -> Void)? { get set }
+}
+
+/// So that other conformers keep compiling: no paced speaker by default.
+public extension GlassesTransport {
+    var canWriteSpeaker: Bool { false }
+    func writeSpeakerNow(_ data: Data) {}
+    var onSpeakerRoom: (() -> Void)? {
+        get { nil }
+        set {}
+    }
 }

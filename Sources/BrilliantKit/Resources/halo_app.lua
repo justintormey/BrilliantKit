@@ -6,6 +6,10 @@
 -- write. A longer message goes on in [0x7F][type][more payload] writes.
 -- Glasses to phone: [type][payload]. Types match BrilliantMessageType in Swift.
 -- READY is [protocol][capabilities][firmware version].
+--
+-- Replies play through the speaker as one LC3 stream per conversation: the
+-- phone writes LC3 frames to the audio characteristic and the firmware plays
+-- them. This program only starts, stops and flushes that stream.
 
 local PROTOCOL = 2
 
@@ -13,9 +17,10 @@ local MIC_DATA, MIC_END, MIC_LC3 = 0x05, 0x06, 0x11
 local PHOTO_DATA, PHOTO_END = 0x07, 0x08
 local BUTTON, READY, BATTERY, NOTICE = 0x09, 0x0a, 0x0c, 0x0e
 local TAKE_PHOTO, SCREEN, BUTTON_SEEN, MIC = 0x0d, 0x21, 0x22, 0x30
+local SPEAKER, SPEAKER_STATS = 0x31, 0x0f
 local RESET_PARTIAL, CONT = 0x7e, 0x7f
 
-local NOTICE_PHOTO_FAILED, NOTICE_MIC_LOST, NOTICE_STOPPED, NOTICE_LENS = 1, 2, 3, 5
+local NOTICE_PHOTO_FAILED, NOTICE_MIC_LOST, NOTICE_STOPPED, NOTICE_SPEAKER_FAILED, NOTICE_LENS = 1, 2, 3, 4, 5
 local QUALITY = { [0] = 'VERY_LOW', 'LOW', 'MEDIUM', 'HIGH', 'VERY_HIGH' }
 local COLORS = { [0] = 0xFFFFFF, 0x4DD2FF, 0xFFB000, 0xFF5050, 0x9A9A9A }
 local ROW_HEIGHT = 20
@@ -28,6 +33,7 @@ local lens_on = false
 local mic_on = false
 local mic_running = nil -- the running microphone's rate, codec and echo flags
 local mic_lc3, mic_seq, mic_carry = false, 0, ''
+local speaker_on, speaker_cfg = false, nil
 local photo = nil
 local press_deadline, message_until = nil, nil
 local connected = true
@@ -141,7 +147,9 @@ local function local_message(first, second)
     message_until = now() + 4
 end
 
+-- While the speaker streams, the phone plays its own cues in the stream.
 local function tone(seed)
+    if speaker_on then return end
     if frame.sound then
         try(frame.sound.play_async, 'blip', { seed = seed, duration_ms = 150, volume = 25 })
     end
@@ -244,6 +252,63 @@ local function pump_mic()
     end
 end
 
+-- Speaker ---------------------------------------------------------------
+
+-- One LC3 stream (16 kHz, 10 ms frames, 32 kbps) for a whole conversation.
+-- Between replies the firmware plays silence, which keeps the echo canceller's
+-- reference going.
+local function start_speaker(volume, gain, budget)
+    if not frame.speaker then
+        notice(NOTICE_SPEAKER_FAILED, 'no speaker')
+        return
+    end
+    speaker_cfg = { encoder = 'lc3', sample_rate = 16000, channels = 1, duration = 1000,
+                    bitrate = 32000, volume = volume, gain = gain, budget = budget }
+    local ok, err
+    for _ = 1, 10 do -- a tone holds the speaker for up to 150 ms
+        ok, err = try(frame.speaker.start, speaker_cfg)
+        if ok then break end
+        frame.sleep(0.05)
+    end
+    speaker_on = ok
+    if ok then
+        if frame.speaker.stats then try(frame.speaker.stats, true) end
+    else
+        notice(NOTICE_SPEAKER_FAILED, err)
+    end
+end
+
+local function stop_speaker()
+    if speaker_on then
+        speaker_on = false
+        try(frame.speaker.stop)
+    end
+end
+
+local send_speaker_stats -- defined below; a flush answers with it
+
+-- For Hush and talking over a reply: stop() empties the firmware's 8 KB ring.
+local function flush_speaker()
+    if speaker_on then
+        try(frame.speaker.stop)
+        local ok, err = try(frame.speaker.start, speaker_cfg)
+        if not ok then
+            speaker_on = false
+            notice(NOTICE_SPEAKER_FAILED, err)
+        end
+    end
+    send_speaker_stats() -- the phone waits for this: sound sent after it is not flushed
+end
+
+-- Always answers, with zeros when the firmware has no stats.
+function send_speaker_stats() -- assigns the local above
+    local ok, s = false, nil
+    if frame.speaker and frame.speaker.stats then ok, s = try(frame.speaker.stats) end
+    if not ok or type(s) ~= 'table' then s = {} end
+    send(string.char(SPEAKER_STATS) .. string.pack('>I4I4I4I4I4', s.ble_bytes or 0,
+        s.ble_rejected_bytes or 0, s.frames_decoded or 0, s.frames_plc or 0, s.bytes_misaligned or 0), 0.5)
+end
+
 -- Camera ----------------------------------------------------------------
 
 local function end_photo(err)
@@ -319,6 +384,20 @@ local function handle(kind, payload)
         start_photo(payload:byte(1))
     elseif kind == BUTTON_SEEN then
         press_deadline = nil
+    elseif kind == SPEAKER then
+        -- [op][volume 0-100][gain 0-12][budget 0 or 10-100]; op 0 stop, 1 start, 2 flush, 3 stats
+        local op = payload:byte(1)
+        if op == 1 then
+            local budget = payload:byte(4) or 50
+            if budget ~= 0 then budget = math.max(10, math.min(100, budget)) end
+            start_speaker(math.min(100, payload:byte(2) or 60), math.min(12, payload:byte(3) or 3), budget)
+        elseif op == 0 then
+            stop_speaker()
+        elseif op == 2 then
+            flush_speaker()
+        elseif op == 3 then
+            send_speaker_stats()
+        end
     end
 end
 
@@ -370,6 +449,7 @@ local function phone_gone()
         try(frame.microphone.stop)
     end
     if photo then end_photo() end
+    stop_speaker()
     inbox, outbox, partials, press_deadline = {}, {}, {}, nil
     if was_busy or next(rows) then local_message('PHONE LOST', 'WAITING') end
 end
@@ -469,6 +549,7 @@ end
 local ok, err = pcall(run)
 pcall(forget_callbacks)
 pcall(frame.microphone.stop)
+if frame.speaker then pcall(frame.speaker.stop) end
 pcall(frame.camera.power_save, true)
 pcall(blank_lens)
 if not ok and not tostring(err):find('interrupted$') then

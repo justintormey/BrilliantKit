@@ -1,0 +1,325 @@
+import Foundation
+
+/// The glasses' speaker counters, from `HaloSpeaker.stats()`.
+public struct HaloSpeakerStats: Sendable, Equatable {
+    /// Bytes the glasses took from the audio characteristic.
+    public var bleBytes: UInt32
+    /// Bytes refused because the glasses' 8 KB ring was full.
+    public var bleRejectedBytes: UInt32
+    public var framesDecoded: UInt32
+    /// Frames the decoder had to make up (packet-loss concealment).
+    public var framesPLC: UInt32
+    /// Bytes that did not line up with a frame.
+    public var bytesMisaligned: UInt32
+
+    /// `>I4 I4 I4 I4 I4`, the payload of message 0x0F.
+    init?(_ payload: Data) {
+        guard payload.count >= 20 else { return nil }
+        let bytes = Array(payload.prefix(20))
+        func word(_ at: Int) -> UInt32 { bytes[at..<at + 4].reduce(0) { $0 << 8 | UInt32($1) } }
+        bleBytes = word(0)
+        bleRejectedBytes = word(4)
+        framesDecoded = word(8)
+        framesPLC = word(12)
+        bytesMisaligned = word(16)
+    }
+}
+
+/// Plays replies through Halo's own speaker.
+///
+/// One LC3 stream (16 kHz, 10 ms, 32 kbps) is opened per conversation with `arm`
+/// and closed with `disarm`. Gemini's 24 kHz PCM is resampled, cut into 160-sample
+/// frames and encoded on the phone, then written to the audio characteristic by a
+/// 10 ms timer that keeps about 100 ms ahead of what the glasses play
+/// (`SpeakerPacer`). Owned by `BrilliantManager` as `speaker`.
+@MainActor
+public final class HaloSpeaker {
+    public struct Settings: Sendable, Equatable {
+        public var volume = 60
+        /// Higher gain makes the frame buzz into the microphone.
+        public var gain = 3
+        /// 0, or 10-100. Never changed mid-stream: that restarts it and drops queued sound.
+        public var budget = 50
+        public init(volume: Int = 60, gain: Int = 3, budget: Int = 50) {
+            self.volume = volume
+            self.gain = gain
+            self.budget = budget
+        }
+    }
+
+    public enum Cue: Sendable {
+        /// 880 Hz, 120 ms: listening.
+        case listening
+        /// 1320 Hz, 80 ms: a photo.
+        case photo
+    }
+
+    public private(set) var isArmed = false
+    /// A reply is queued or may still be playing.
+    public var isSpeaking: Bool { pacer.isSpeechPlaying(at: .now) }
+    /// The pacer is writing: sound is queued or the closing silence is going out.
+    public var isTransmitting: Bool { pacer.isTransmitting }
+    /// The last frame of speech has played (estimated).
+    public var onDrained: (() -> Void)?
+    /// The link stopped taking sound, or the glasses could not start their speaker.
+    /// Play the rest on the iPhone.
+    public var onFailed: ((String) -> Void)?
+
+    private let transport: GlassesTransport
+    /// Sends a SPEAKER (0x31) message through the manager's write chain.
+    var sendControl: (Data) async throws -> Void = { _ in throw BrilliantError.notConnected }
+    var log: (String) -> Void = { _ in }
+
+    private var pacer = SpeakerPacer()
+    private let resampler = SpeakerResampler()
+    private var encoder: LC3Encoder?
+    /// Resampled samples short of a whole frame.
+    private var carry: [Int16] = []
+    private var timer: DispatchSourceTimer?
+    private var wasSpeaking = false
+    private var holdRelease: Task<Void, Never>?
+    private var statsWaiters: [UUID: CheckedContinuation<HaloSpeakerStats, Error>] = [:]
+    private var failedText: String?
+
+    /// How long `arm` waits for the glasses to report a failed start. Tests shorten it.
+    var armSettle: Duration = .milliseconds(300)
+    var flushHoldLimit: Duration = .milliseconds(300)
+
+    init(transport: GlassesTransport) {
+        self.transport = transport
+    }
+
+    // MARK: - Opening and closing the stream
+
+    /// Starts the glasses' speaker stream, then writes 200 ms of silence so the
+    /// first reply does not start on an empty ring.
+    func arm(_ settings: Settings) async throws {
+        let budget = settings.budget == 0 ? 0 : max(10, min(100, settings.budget))
+        failedText = nil
+        pacer.clear()
+        pacer.holdUntilAck = false
+        newStream()
+        try await sendControl(Data([
+            1, UInt8(max(0, min(100, settings.volume))), UInt8(max(0, min(12, settings.gain))), UInt8(budget)
+        ]))
+        isArmed = true
+        // Straight to the link, not through the pacer, whose prebuffer would hold them back.
+        let silence = Data(Array(repeating: LC3Encoder.silenceFrame, count: 4).joined())
+        for _ in 0..<5 {
+            try await waitForRoom()
+            transport.writeSpeakerNow(silence)
+        }
+        try await Task.sleep(for: armSettle)
+        if let failedText {
+            isArmed = false
+            throw BrilliantError.speakerFailed(failedText)
+        }
+        log("Speaker on")
+    }
+
+    /// Stops the stream on the glasses.
+    func disarm() async {
+        let wasArmed = isArmed
+        stopLocally()
+        if wasArmed {
+            try? await sendControl(Data([0]))
+            log("Speaker off")
+        }
+    }
+
+    /// The link dropped: the glasses' program and ring are gone, so nothing is written.
+    func linkDropped() {
+        stopLocally()
+    }
+
+    private func stopLocally() {
+        isArmed = false
+        pacer.clear()
+        pacer.holdUntilAck = false
+        holdRelease?.cancel()
+        holdRelease = nil
+        stopTimer()
+        newStream()
+        wasSpeaking = false
+        let waiters = statsWaiters.values
+        statsWaiters = [:]
+        waiters.forEach { $0.resume(throwing: BrilliantError.notConnected) }
+    }
+
+    private func newStream() {
+        carry = []
+        resampler.reset()
+        encoder = try? LC3Encoder()
+    }
+
+    private func waitForRoom() async throws {
+        for _ in 0..<200 {
+            if transport.canWriteSpeaker { return }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        throw BrilliantError.timeout
+    }
+
+    // MARK: - Sound
+
+    /// Queues 24 kHz mono 16-bit PCM from Gemini. Ignored unless armed.
+    public func play(_ pcm24k: Data) {
+        guard isArmed else { return }
+        let samples = resampler.convert(pcm24k)
+        guard !samples.isEmpty else { return }
+        if !pacer.isTransmitting {
+            // 200 ms of lead-in, so the first word is not clipped.
+            pacer.enqueue(Array(repeating: LC3Encoder.silenceFrame, count: 20), kind: .silence, now: .now)
+        }
+        carry += samples
+        pacer.enqueue(encodeWholeFrames(), kind: .speech, now: .now)
+        startTimer()
+    }
+
+    /// Plays a short tone at once, without waiting for the prebuffer.
+    public func playCue(_ cue: Cue) {
+        guard isArmed else { return }
+        let (hz, ms): (Double, Int) = switch cue {
+        case .listening: (880, 120)
+        case .photo: (1320, 80)
+        }
+        let count = 16 * ms, fade = 160
+        let tone: [Int16] = (0..<count).map { i in
+            let edge = min(1, Double(min(i, count - 1 - i)) / Double(fade))
+            return Int16(sin(2 * .pi * hz * Double(i) / 16_000) * edge * 9_000)
+        }
+        let frames = stride(from: 0, to: count, by: 160).compactMap { start -> [UInt8]? in
+            try? encoder?.encode(Array(tone[start..<start + 160]))
+        }
+        pacer.enqueue(frames, kind: .cue, now: .now)
+        startTimer()
+    }
+
+    /// Hush or talking over a reply: drops what is queued here and on the glasses.
+    /// Nothing more is written until the glasses confirm (0x0F) or 300 ms pass, so
+    /// the next reply is not flushed with the old one.
+    public func flush() async {
+        guard isArmed else { return }
+        pacer.clear()
+        pacer.holdUntilAck = true
+        newStream()
+        wasSpeaking = false
+        holdRelease?.cancel()
+        let limit = flushHoldLimit
+        holdRelease = Task { [weak self] in
+            try? await Task.sleep(for: limit)
+            guard !Task.isCancelled else { return }
+            self?.releaseHold()
+        }
+        do {
+            try await sendControl(Data([2]))
+        } catch {
+            releaseHold()
+        }
+    }
+
+    private func releaseHold() {
+        holdRelease?.cancel()
+        holdRelease = nil
+        guard pacer.holdUntilAck else { return }
+        pacer.holdUntilAck = false
+        tick()
+    }
+
+    /// The glasses' speaker counters. Waits up to 1 s for the answer.
+    public func stats() async throws -> HaloSpeakerStats {
+        try await sendControl(Data([3]))
+        let id = UUID()
+        return try await withCheckedThrowingContinuation { continuation in
+            statsWaiters[id] = continuation
+            Task { [weak self] in
+                try? await Task.sleep(for: .seconds(1))
+                self?.statsWaiters.removeValue(forKey: id)?.resume(throwing: BrilliantError.timeout)
+            }
+        }
+    }
+
+    /// Waits until no speech is playing, for at most `max`.
+    func waitForSpeechGap(max: Duration = .milliseconds(2500)) async {
+        let end = ContinuousClock.now + max
+        while isSpeaking, ContinuousClock.now < end {
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+    }
+
+    // MARK: - From the glasses
+
+    /// Message 0x0F: the answer to a flush or a stats request.
+    func received(stats payload: Data) {
+        releaseHold()
+        guard let stats = HaloSpeakerStats(payload) else { return }
+        let waiters = statsWaiters.values
+        statsWaiters = [:]
+        waiters.forEach { $0.resume(returning: stats) }
+    }
+
+    /// NOTICE 4: the glasses could not start or restart their speaker.
+    func failed(_ text: String) {
+        failedText = text
+        guard isArmed else { return }
+        log("Speaker failed: \(text)")
+        stopLocally()
+        onFailed?(text)
+    }
+
+    /// There is room on the link again: wake a timer that is waiting for work.
+    func roomAvailable() {
+        if timer == nil, pacer.isTransmitting { startTimer() }
+    }
+
+    // MARK: - Pacing
+
+    private func encodeWholeFrames() -> [[UInt8]] {
+        guard let encoder else { return [] }
+        let whole = carry.count - carry.count % 160
+        guard whole > 0 else { return [] }
+        let frames = stride(from: 0, to: whole, by: 160).compactMap { start in
+            try? encoder.encode(Array(carry[start..<start + 160]))
+        }
+        carry.removeFirst(whole)
+        return frames
+    }
+
+    private func startTimer() {
+        guard timer == nil else { return }
+        let source = DispatchSource.makeTimerSource(queue: .main)
+        source.schedule(deadline: .now(), repeating: .milliseconds(10), leeway: .nanoseconds(0))
+        source.setEventHandler { [weak self] in
+            MainActor.assumeIsolated { self?.tick() }
+        }
+        timer = source
+        source.resume()
+    }
+
+    private func stopTimer() {
+        timer?.cancel()
+        timer = nil
+    }
+
+    private func tick() {
+        let now = ContinuousClock.now
+        // The last part frame of a reply goes out padded once the queue runs dry.
+        if pacer.queuedFrames == 0, !carry.isEmpty, !pacer.holdUntilAck {
+            carry += Array(repeating: 0, count: 160 - carry.count % 160)
+            pacer.enqueue(encodeWholeFrames(), kind: .speech, now: now)
+        }
+        if let data = pacer.tick(now: now, canWrite: transport.canWriteSpeaker, maxWriteLength: transport.maxWriteLength) {
+            transport.writeSpeakerNow(data)
+        }
+        if pacer.linkLost {
+            log("Speaker: the link stopped taking sound")
+            stopLocally()
+            onFailed?("The glasses stopped taking sound.")
+            return
+        }
+        let speaking = pacer.isSpeechPlaying(at: now)
+        if wasSpeaking, !speaking { onDrained?() }
+        wasSpeaking = speaking
+        if pacer.finished, !speaking, !pacer.holdUntilAck { stopTimer() }
+    }
+}

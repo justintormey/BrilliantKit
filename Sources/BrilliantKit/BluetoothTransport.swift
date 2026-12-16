@@ -23,6 +23,7 @@ final class BluetoothTransport: NSObject, GlassesTransport {
     private var wantedID: UUID?
 
     private var writeInFlight: CheckedContinuation<Void, Error>?
+    var onSpeakerRoom: (() -> Void)?
     private var pairingAttempts = 0
     private let maxPairingAttempts = 5
 
@@ -153,6 +154,16 @@ final class BluetoothTransport: NSObject, GlassesTransport {
         guard linked, let peripheral else { throw BrilliantError.notConnected }
         guard let speaker else { return }
         try await waitForRoom(on: peripheral)
+        peripheral.writeValue(data, for: speaker, type: .withoutResponse)
+    }
+
+    var canWriteSpeaker: Bool {
+        guard linked, speaker != nil, let peripheral else { return false }
+        return peripheral.canSendWriteWithoutResponse
+    }
+
+    func writeSpeakerNow(_ data: Data) {
+        guard linked, let peripheral, let speaker else { return }
         peripheral.writeValue(data, for: speaker, type: .withoutResponse)
     }
 
@@ -301,6 +312,11 @@ extension BluetoothTransport: @preconcurrency CBPeripheralDelegate {
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
         guard error == nil, let data = characteristic.value else { return }
         onEvent?(.received(data))
+    }
+
+    func peripheralIsReady(toSendWriteWithoutResponse peripheral: CBPeripheral) {
+        guard peripheral === self.peripheral else { return }
+        onSpeakerRoom?()
     }
 
     func peripheral(_ peripheral: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?) {

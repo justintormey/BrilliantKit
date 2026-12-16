@@ -33,6 +33,15 @@ final class FakeTransport: GlassesTransport {
     }
     var maxWriteLength: Int { 182 }
     func writeSpeaker(_ data: Data) async throws {}
+    var speakerWritten: [Data] = []
+    var speakerRoom = true
+    var canWriteSpeaker: Bool { linked && speakerRoom }
+    var onSpeakerRoom: (() -> Void)?
+    func writeSpeakerNow(_ data: Data) {
+        XCTAssertTrue(canWriteSpeaker)
+        XCTAssertLessThanOrEqual(data.count, maxWriteLength)
+        speakerWritten.append(data)
+    }
 
     func write(_ data: Data, acknowledged: Bool) async throws {
         guard linked else { throw BrilliantError.notConnected }
@@ -494,5 +503,161 @@ final class GlassesManagerTests: XCTestCase {
         fake.reply([1, 0x0e, 5])
         try await Task.sleep(for: .milliseconds(100))
         XCTAssertEqual(fake.count(of: 0x21), 7)
+    }
+
+    // MARK: Speaker
+
+    /// 24 kHz 16-bit PCM, as Gemini sends it.
+    private func reply(seconds: Double) -> Data {
+        let count = Int(24_000 * seconds)
+        var data = Data(capacity: count * 2)
+        for i in 0..<count {
+            let value = Int16(sin(2 * .pi * 440 * Double(i) / 24_000) * 8_000)
+            withUnsafeBytes(of: value.littleEndian) { data.append(contentsOf: $0) }
+        }
+        return data
+    }
+
+    private func armed() async throws -> BrilliantManager {
+        fake.inRange = [a]
+        let manager = manager()
+        manager.speaker.armSettle = .milliseconds(20)
+        await manager.connectAndPrepare()
+        try await manager.speaker.arm(.init())
+        return manager
+    }
+
+    private let statsReply: [UInt8] = [1, 0x0f] + [0, 0, 0x1f, 0x40] + [0, 0, 0, 0] + [0, 0, 0, 200] + [0, 0, 0, 2] + [0, 0, 0, 0]
+
+    func testArmStartsTheSpeakerThenWritesSilence() async throws {
+        let manager = try await armed()
+        XCTAssertEqual(fake.messages.last, Data([0x01, 0x31, 0x00, 0x04, 0x01, 0x3C, 0x03, 0x32]))
+        XCTAssertTrue(manager.speaker.isArmed)
+        let silence = Data(Array(repeating: LC3Encoder.silenceFrame, count: 4).joined())
+        XCTAssertEqual(fake.speakerWritten, Array(repeating: silence, count: 5))   // 20 frames, 800 B
+    }
+
+    func testRepliesAreEncodedAndPaced() async throws {
+        let manager = try await armed()
+        fake.speakerWritten = []
+        manager.speaker.play(reply(seconds: 1))
+        XCTAssertTrue(manager.speaker.isSpeaking)
+        try await Task.sleep(for: .milliseconds(500))
+        // 20 frames of lead-in plus 100 of speech; about 60 played in 500 ms, never far ahead.
+        let frames = fake.speakerWritten.reduce(0) { $0 + $1.count } / 40
+        XCTAssertTrue(fake.speakerWritten.allSatisfy { $0.count % 40 == 0 && $0.count <= 160 })
+        XCTAssertGreaterThan(frames, 40)
+        XCTAssertLessThan(frames, 90)
+        var drained = false
+        manager.speaker.onDrained = { drained = true }
+        await until({ drained }, "the reply never finished")
+        XCTAssertFalse(manager.speaker.isSpeaking)
+    }
+
+    func testFlushWaitsForTheGlassesBeforeTheNextReply() async throws {
+        let manager = try await armed()
+        manager.speaker.play(reply(seconds: 2))
+        await until { self.fake.speakerWritten.count > 10 }
+        await manager.speaker.flush()
+        XCTAssertEqual(fake.messages.last, Data([0x01, 0x31, 0x00, 0x01, 0x02]))
+        XCTAssertFalse(manager.speaker.isSpeaking)
+        let before = fake.speakerWritten.count
+        manager.speaker.playCue(.listening)   // would go out at once if not held
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertEqual(fake.speakerWritten.count, before)
+        fake.reply(statsReply)
+        await until { self.fake.speakerWritten.count > before }
+
+        // No answer: the hold ends by itself after 300 ms.
+        await manager.speaker.flush()
+        let held = fake.speakerWritten.count
+        manager.speaker.playCue(.photo)
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(fake.speakerWritten.count, held)
+        await until { self.fake.speakerWritten.count > held }
+    }
+
+    func testDisarmStopsTheSpeaker() async throws {
+        let manager = try await armed()
+        await manager.speaker.disarm()
+        XCTAssertEqual(fake.messages.last, Data([0x01, 0x31, 0x00, 0x01, 0x00]))
+        XCTAssertFalse(manager.speaker.isArmed)
+        manager.speaker.play(reply(seconds: 0.5))
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(fake.speakerWritten.count, 5)   // only arm's silence
+    }
+
+    @available(*, deprecated)
+    func testRawSpeakerBytesAreRefusedWhileArmed() async throws {
+        let manager = try await armed()
+        do {
+            try await manager.sendSpeakerAudio(Data(count: 320))
+            XCTFail("raw bytes went into the LC3 stream")
+        } catch BrilliantError.busy {}
+        await manager.speaker.disarm()
+        try await manager.sendSpeakerAudio(Data(count: 320))
+    }
+
+    func testSpeakerStatsAreRead() async throws {
+        let manager = try await armed()
+        let fake = self.fake!
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(50))
+            fake.reply(self.statsReply)
+        }
+        let stats = try await manager.speaker.stats()
+        XCTAssertEqual(fake.messages.last, Data([0x01, 0x31, 0x00, 0x01, 0x03]))
+        XCTAssertEqual(stats.bleBytes, 8000)
+        XCTAssertEqual(stats.bleRejectedBytes, 0)
+        XCTAssertEqual(stats.framesDecoded, 200)
+        XCTAssertEqual(stats.framesPLC, 2)
+        XCTAssertEqual(stats.bytesMisaligned, 0)
+    }
+
+    func testSpeakerFailureIsReported() async throws {
+        let manager = try await armed()
+        var failure: String?
+        manager.speaker.onFailed = { failure = $0 }
+        manager.speaker.play(reply(seconds: 1))
+        fake.reply([1, 0x0e, 4] + Array("speaker is busy".utf8))
+        await until { failure == "speaker is busy" }
+        XCTAssertFalse(manager.speaker.isArmed)
+        XCTAssertFalse(manager.speaker.isSpeaking)
+
+        // Failing while arming throws instead.
+        manager.speaker.armSettle = .milliseconds(200)
+        let fake = self.fake!
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(50))
+            fake.reply([1, 0x0e, 4, 0x6e, 0x6f])
+        }
+        do {
+            try await manager.speaker.arm(.init())
+            XCTFail("arm should have failed")
+        } catch BrilliantError.speakerFailed(let text) {
+            XCTAssertEqual(text, "no")
+        }
+        XCTAssertFalse(manager.speaker.isArmed)
+    }
+
+    func testLinkThatStopsTakingSoundFailsOver() async throws {
+        let manager = try await armed()
+        var failure: String?
+        manager.speaker.onFailed = { failure = $0 }
+        fake.speakerRoom = false
+        manager.speaker.playCue(.listening)
+        await until { failure != nil }   // 60 busy ticks
+        XCTAssertFalse(manager.speaker.isArmed)
+    }
+
+    func testALinkDropDisarmsWithoutWriting() async throws {
+        let manager = try await armed()
+        manager.speaker.play(reply(seconds: 1))
+        fake.drop()
+        XCTAssertFalse(manager.speaker.isArmed)
+        XCTAssertFalse(manager.speaker.isSpeaking)
+        let count = fake.messages.count
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(fake.messages.count, count)
     }
 }

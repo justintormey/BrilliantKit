@@ -106,12 +106,26 @@ public final class EmulatorTransport: GlassesTransport {
         try await send(1, data)
     }
 
-    private func send(_ kind: UInt8, _ data: Data) async throws {
-        guard linked, let connection else { throw BrilliantError.notConnected }
-        guard data.count <= maxWriteLength else { throw BrilliantError.payloadTooLarge }
+    public var canWriteSpeaker: Bool { linked }
+    public var onSpeakerRoom: (() -> Void)?
+
+    /// Hands the write to the connection straight away, so two writes can never swap.
+    public func writeSpeakerNow(_ data: Data) {
+        guard linked, let connection, data.count <= maxWriteLength else { return }
+        connection.send(content: Self.frame(1, data), completion: .idempotent)
+    }
+
+    private static func frame(_ kind: UInt8, _ data: Data) -> Data {
         var packet = withUnsafeBytes(of: UInt32(data.count + 1).bigEndian) { Data($0) }
         packet.append(kind)
         packet.append(data)
+        return packet
+    }
+
+    private func send(_ kind: UInt8, _ data: Data) async throws {
+        guard linked, let connection else { throw BrilliantError.notConnected }
+        guard data.count <= maxWriteLength else { throw BrilliantError.payloadTooLarge }
+        let packet = Self.frame(kind, data)
         try await withCheckedThrowingContinuation { (done: CheckedContinuation<Void, Error>) in
             connection.send(content: packet, completion: .contentProcessed { error in
                 if let error { done.resume(throwing: error) } else { done.resume() }
