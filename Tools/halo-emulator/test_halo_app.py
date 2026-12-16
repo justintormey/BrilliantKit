@@ -20,6 +20,7 @@ TAKE_PHOTO, SCREEN, BUTTON_SEEN, MIC = 0x0D, 0x21, 0x22, 0x30
 RESET_PARTIAL, CONT = 0x7E, 0x7F
 SPEAKER, SPEAKER_STATS = 0x31, 0x0F
 STANDBY, WAKE, STANDBY_ENTERED, KEEPALIVE = 0x32, 0x33, 0x10, 0xFE
+PAN = 0x23
 
 
 def message(kind, payload=b""):
@@ -503,6 +504,59 @@ def test_lens_power_save_at_boot(tmp_path):
     h = Halo(tmp_path, before_start=lit_by_the_last_program)
     assert h.emu._display._suspended is True
     h.emu.stop()
+
+
+# Pan --------------------------------------------------------------------
+
+def pan(x, y):
+    return message(PAN, bytes([x + 50, y + 50]))
+
+
+def test_pan_message_sets_and_clamps(halo):
+    assert halo.sent(READY)[0][2] & 16  # the emulator can pan
+    halo.send(message(PAN, bytes([0, 100])))
+    assert until(lambda: halo.emu._display.get_pan() == (-50, 50))
+    halo.send(message(PAN, bytes([255, 7])))  # past the edge: kept to 50
+    assert until(lambda: halo.emu._display.get_pan() == (50, -43))
+    halo.send(pan(-3, 12))
+    assert until(lambda: halo.emu._display.get_pan() == (-3, 12))
+    halo.send(message(PAN, bytes([60])))  # too short: ignored
+    halo.send(pan(4, -4))
+    assert until(lambda: halo.emu._display.get_pan() == (4, -4))
+    assert halo.emu._display.pan_calls == [(-50, 50), (50, -43), (-3, 12), (4, -4)]
+
+
+def test_same_pan_is_not_written_again(halo):
+    time.sleep(0.2)
+    assert halo.emu._display.pan_calls == []  # nothing written at boot
+    halo.send(pan(10, -5))
+    halo.send(pan(10, -5))
+    halo.send(pan(-20, 30))  # the next change shows both were handled
+    assert until(lambda: halo.emu._display.get_pan() == (-20, 30))
+    assert halo.emu._display.pan_calls == [(10, -5), (-20, 30)]
+    halo.send(pan(-20, 30))
+    halo.send(screen((60, 60, 0, "AFTER")))
+    assert until(halo.lit)
+    assert halo.emu._display.pan_calls == [(10, -5), (-20, 30)]
+
+
+def test_pan_saved_by_the_last_program_is_not_written_at_boot(tmp_path):
+    def panned_before(emu):
+        emu._display.set_pan(8, 9)
+        emu._display.pan_calls.clear()
+
+    h = Halo(tmp_path, before_start=panned_before)
+    try:
+        time.sleep(0.2)
+        assert h.emu._display.pan_calls == []
+        h.send(pan(8, 9))  # the phone re-sends it after READY: no flash write
+        h.send(screen((60, 60, 0, "SAME")))
+        assert until(h.lit)
+        assert h.emu._display.pan_calls == []
+        assert h.emu._display.get_pan() == (8, 9)
+        assert h.emu.get_error() is None
+    finally:
+        h.emu.stop()
 
 
 # Speaker ----------------------------------------------------------------

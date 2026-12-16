@@ -54,6 +54,7 @@ public enum BrilliantMessageType: UInt8, Sendable {
     case audioLC3 = 0x11          // Halo only: [sequence][LC3 frames, 40 bytes each]
     case lensRows = 0x21          // Halo only: a whole screen of text
     case buttonSeen = 0x22        // Halo only: the phone is handling the press
+    case displayPan = 0x23        // Halo only: [x + 50][y + 50], where the picture sits in view
     case microphoneControl = 0x30
     case speakerControl = 0x31    // Halo only: [op][volume][gain][budget]; op 0 stop, 1 start, 2 flush, 3 stats
     /// Halo only: `[flags][rate/1000][codec][mic flags][idle s]`. Flags: bit0 sound wake,
@@ -194,6 +195,13 @@ public final class BrilliantManager {
     /// yet. Its sound waits in `takeWakeAudio()`.
     public private(set) var micStartedByGlasses = false
 
+    // MARK: Display pan (Halo)
+    /// Where the picture sits in the wearer's view. The kit does not save it: the
+    /// app keeps it and sets it after launch. Sent 600 ms after the last change
+    /// (the glasses write it to flash) and again after every program start.
+    /// Nil sends nothing, and the glasses keep the pan they have.
+    public var displayPan: HaloPan? { didSet { if displayPan != oldValue { schedulePan() } } }
+
     public static let pairingHelp = """
     The glasses refused this phone. Hold their button for 5 seconds until it chimes, then try again. \
     If that fails, open Settings > Bluetooth, tap the i beside the glasses and choose Forget This Device.
@@ -254,6 +262,9 @@ public final class BrilliantManager {
     private var requestedListenOnWake = false
     /// The glasses hold an idle policy (idle > 0). Without one nothing is sent, as before.
     private var policyOnGlasses = false
+    /// How long `displayPan` waits for more changes before it is sent. Tests shorten it.
+    var panDebounce: Duration = .milliseconds(600)
+    private var panTask: Task<Void, Never>?
 
     /// - Parameter restoreIdentifier: pass one only if the app has the
     ///   bluetooth-central background mode. iOS then relaunches the app for the glasses.
@@ -398,6 +409,8 @@ public final class BrilliantManager {
         lensBlankedByStandby = false
         lensRetryTask?.cancel()
         lensRetryTask = nil
+        panTask?.cancel()
+        panTask = nil
         lastWrite = nil
         replies = []
         finishReply(.failure(BrilliantError.notConnected))
@@ -499,6 +512,8 @@ public final class BrilliantManager {
             logEvent("Glasses program running")
             policyOnGlasses = false   // the program that just started has none
             sendPolicy()
+            panTask?.cancel()
+            panTask = Task { await sendPan() }
         } catch {
             logEvent("Could not start the glasses program: \(error.localizedDescription)")
             if connectionState == .luaLoading {
@@ -719,6 +734,26 @@ public final class BrilliantManager {
         policyListensOnWake = policy.listenOnWake
         let flags: UInt8 = (policy.soundWake ? 1 : 0) | (policy.listenOnWake ? 2 : 0)
         Task { try? await send(.standby, Data([flags] + wakeMicrophone + [idle])) }
+    }
+
+    private func schedulePan() {
+        panTask?.cancel()
+        guard displayPan != nil else { panTask = nil; return }
+        let delay = panDebounce
+        panTask = Task { [weak self] in
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled else { return }
+            await self?.sendPan()
+        }
+    }
+
+    private func sendPan() async {
+        guard connectionState == .ready, isHalo, capabilities.contains(.displayPan), let pan = displayPan else { return }
+        do {
+            try await send(.displayPan, pan.payload)
+        } catch {
+            logEvent("Could not move the picture: \(error.localizedDescription)")
+        }
     }
 
     /// Puts the glasses to sleep now: display, microphone and speaker off. A press,

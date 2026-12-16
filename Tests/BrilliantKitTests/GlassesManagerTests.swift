@@ -995,4 +995,69 @@ final class GlassesManagerTests: XCTestCase {
         XCTAssertEqual(manager.powerState, .awake)
         await until { self.fake.count(of: 0x21) == lens + 1 }   // the blanked lens is drawn again
     }
+
+    // MARK: Display pan
+
+    func testPanIsClampedToTheFirmwareRange() {
+        var pan = HaloPan(x: -80, y: 51)
+        XCTAssertEqual(pan, HaloPan(x: -50, y: 50))
+        pan.x = 200
+        pan.y = -3
+        XCTAssertEqual(pan.x, 50)
+        XCTAssertEqual(pan.y, -3)
+    }
+
+    func testPanIsSentOnceAfterQuickChangesAndAgainAfterReady() async {
+        let manager = await sleepy()
+        manager.panDebounce = .milliseconds(150)
+        try? await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(fake.count(of: 0x23), 0, "nothing until the app sets a pan")
+
+        manager.displayPan = HaloPan(x: 10, y: -5)
+        manager.displayPan = HaloPan(x: -60, y: 70)
+        manager.displayPan = HaloPan(x: 3, y: 4)
+        await until { self.fake.count(of: 0x23) == 1 }
+        try? await Task.sleep(for: .milliseconds(300))
+        XCTAssertEqual(fake.count(of: 0x23), 1, "three quick changes are one write")
+        XCTAssertEqual(fake.messages.last, Data([0x01, 0x23, 0x00, 0x02, 53, 54]))
+
+        manager.displayPan = HaloPan(x: -50, y: 50)
+        await until { self.fake.count(of: 0x23) == 2 }
+        XCTAssertEqual(fake.payloads(of: 0x23).last, [0, 100])
+
+        // A reconnect's new program gets it again, without waiting.
+        manager.panDebounce = .seconds(30)
+        fake.drop()
+        await until { manager.connectionState == .ready }
+        await until { self.fake.count(of: 0x23) == 3 }
+        XCTAssertEqual(fake.payloads(of: 0x23).last, [0, 100])
+
+        manager.displayPan = nil   // the glasses keep what they have
+        try? await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(fake.count(of: 0x23), 3)
+    }
+
+    func testPanSetBeforeConnectingIsSentAfterReady() async {
+        fake.inRange = [a]
+        fake.ready = [0x01, 0x0a, 2, 0x3F] + Array("0.8.35".utf8)
+        let manager = manager()
+        manager.panDebounce = .milliseconds(20)
+        manager.displayPan = HaloPan(x: -7, y: 12)
+        try? await Task.sleep(for: .milliseconds(60))   // the debounce ends before the link exists
+        await manager.connectAndPrepare()
+        XCTAssertEqual(manager.connectionState, .ready)
+        await until { self.fake.count(of: 0x23) == 1 }
+        XCTAssertEqual(fake.payloads(of: 0x23), [[43, 62]])
+    }
+
+    func testNoPanWithoutTheCapability() async {
+        fake.inRange = [a]
+        fake.ready = [0x01, 0x0a, 2, 0x2F] + Array("0.8.33".utf8)   // everything but pan
+        let manager = manager()
+        manager.panDebounce = .milliseconds(20)
+        await manager.connectAndPrepare()
+        manager.displayPan = HaloPan(x: 5, y: 5)
+        try? await Task.sleep(for: .milliseconds(150))
+        XCTAssertEqual(fake.count(of: 0x23), 0)
+    }
 }

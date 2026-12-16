@@ -18,6 +18,7 @@ local MIC_DATA, MIC_END, MIC_LC3 = 0x05, 0x06, 0x11
 local PHOTO_DATA, PHOTO_END = 0x07, 0x08
 local BUTTON, READY, BATTERY, NOTICE = 0x09, 0x0a, 0x0c, 0x0e
 local TAKE_PHOTO, SCREEN, BUTTON_SEEN, MIC = 0x0d, 0x21, 0x22, 0x30
+local PAN = 0x23
 local SPEAKER, SPEAKER_STATS = 0x31, 0x0f
 local STANDBY, WAKE, STANDBY_ENTERED, KEEPALIVE = 0x32, 0x33, 0x10, 0xfe
 local RESET_PARTIAL, CONT = 0x7e, 0x7f
@@ -474,6 +475,23 @@ local function standby(sound_wake, listen_on_wake)
     end
 end
 
+-- Pan -------------------------------------------------------------------
+
+-- Where the picture sits in the wearer's view. The firmware saves the pan to
+-- flash on every set_pan and applies the saved value itself after standby,
+-- so it is only written when it changes, and never at boot.
+local function set_pan(x, y)
+    if frame.display.get_pan then
+        local same = false
+        try(function()
+            local px, py = frame.display.get_pan()
+            same = px == x and py == y
+        end)
+        if same then return end
+    end
+    try(frame.display.set_pan, x, y)
+end
+
 -- Events ----------------------------------------------------------------
 
 -- Callbacks run between any two instructions, so they only queue.
@@ -515,6 +533,10 @@ local function handle(kind, payload)
         elseif op == 3 then
             send_speaker_stats()
         end
+    elseif kind == PAN and #payload >= 2 and frame.display.set_pan then
+        -- [x+50][y+50], each kept to -50..50
+        set_pan(math.max(-50, math.min(50, payload:byte(1) - 50)),
+                math.max(-50, math.min(50, payload:byte(2) - 50)))
     elseif kind == STANDBY then
         -- [flags: bit0 sound wake, bit1 listen on wake, bit2 now][rate/1000][codec][mic flags][idle s]
         local flags = payload:byte(1) or 0

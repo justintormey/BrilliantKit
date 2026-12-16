@@ -7,6 +7,9 @@ detail these tests need. Used by bridge.py and test_halo_app.py.
 - Sound: records the seed of every tone that played.
 - Display: `fail_display_wake(n)` makes the next n `power_save(false)` calls
   raise, as a panel that is slow to come back after standby can.
+  `pan_calls` lists the (x, y) of every set_pan call as the program passed
+  them (each one is a flash write on firmware, and 0.8.33 wrapped values past
+  +/-50 instead of clamping).
 - Events: `events` lists microphone and speaker starts and stops in order
   ("mic_start", "mic_stop", "speaker_start", "speaker_stop"), so tests can
   check which came first and spot a flush (a speaker stop then start).
@@ -143,6 +146,11 @@ class ExtDisplayBuffer(DisplayBuffer):
     def __init__(self) -> None:
         super().__init__()
         self.wake_failures = 0
+        self.pan_calls: list[tuple[Any, Any]] = []
+
+    def set_pan(self, x: int = None, y: int = None) -> None:
+        self.pan_calls.append((x, y))
+        super().set_pan(x, y)
 
     def power_save(self, enable: object = None) -> bool | None:
         if enable is False and self.wake_failures > 0:

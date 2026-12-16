@@ -18,7 +18,8 @@
       {"lens": true}                 reply: what is lit, and a PNG
       {"state": true}                reply: microphone, camera and speaker on or off,
                                      the microphone's encoder, aec, voice and gain, and
-                                     "standby", "wakeup_source" and "standby_entries"
+                                     "standby", "wakeup_source", "standby_entries" and
+                                     the display "pan" [x, y]
       {"speaker": true}              reply: the speaker stream: "streaming", its "config",
                                      every frame played ("received", base64), the size of
                                      every write ("writes") and the firmware "stats"
@@ -145,6 +146,7 @@ class Glasses:
                     "speaker": self.emu._speaker._streaming,
                     "standby": self.emu.in_standby, "wakeup_source": self.emu._system.wakeup_source(),
                     "standby_entries": self.emu.standby_entries,
+                    "pan": list(self.emu._display.get_pan()),
                     "running": self.emu.is_running(), **self.emu._microphone.state()}
         if "lens" in command:
             picture = self.emu.get_framebuffer().convert("RGB")
