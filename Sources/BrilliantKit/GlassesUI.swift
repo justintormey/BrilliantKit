@@ -89,6 +89,12 @@ public struct GlassesStatusSection: View {
                         .foregroundStyle(.secondary)
                         .labelStyle(.titleAndIcon)
                 }
+                if glasses.isCharging == true {
+                    Image(systemName: "bolt.fill")
+                        .font(.caption)
+                        .foregroundStyle(.green)
+                        .accessibilityLabel("Charging")
+                }
                 if status.isBusy { ProgressView() }
             }
 
@@ -186,6 +192,9 @@ public struct GlassesStatusPill: View {
                 if status.isReady {
                     Text(status.deviceName)
                     if let b = glasses.batteryLevel { Text("\(b)%") }
+                    if glasses.isCharging == true {
+                        Image(systemName: "bolt.fill").accessibilityLabel("Charging")
+                    }
                 } else if status.isBusy {
                     ProgressView().scaleEffect(0.7)
                 } else {

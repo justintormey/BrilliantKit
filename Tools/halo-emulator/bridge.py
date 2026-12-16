@@ -9,10 +9,16 @@
       {"picture": "<base64 image>"}  what the camera sees
       {"camera_error": true}         the next photo fails
       {"display_wake_fail": n}       the next n tries to wake the lens fail
+      {"aad": 95}                    a sound of 95 dB for the activity detector (wakes standby
+                                     when it is armed and the sound is loud enough)
+      {"wake": "button"}             a press ("button") or a tap ("tap"), as from standby
+      {"battery": 40}                the battery level the firmware reports
+      {"charging": true}             on or off the charger
       {"drop": true}                 cut the link
       {"lens": true}                 reply: what is lit, and a PNG
       {"state": true}                reply: microphone, camera and speaker on or off,
-                                     and the microphone's encoder, aec, voice and gain
+                                     the microphone's encoder, aec, voice and gain, and
+                                     "standby", "wakeup_source" and "standby_entries"
       {"speaker": true}              reply: the speaker stream: "streaming", its "config",
                                      every frame played ("received", base64), the size of
                                      every write ("writes") and the firmware "stats"
@@ -112,6 +118,17 @@ class Glasses:
             self.emu.inject_camera_capture_error()
         if "display_wake_fail" in command:
             self.emu.fail_display_wake(int(command["display_wake_fail"]))
+        if "aad" in command:
+            self.emu.inject_aad(int(command["aad"]))
+        if "wake" in command:
+            if command["wake"] == "tap":
+                self.emu.inject_imu_tap("single")
+            else:
+                self.emu.inject_button_single()
+        if "battery" in command:
+            self.emu.set_battery_level(int(command["battery"]))
+        if "charging" in command:
+            self.emu.set_battery_charging(bool(command["charging"]))
         if "drop" in command and self.client:
             self.client.shutdown(socket.SHUT_RDWR)
         if "events" in command:
@@ -126,6 +143,8 @@ class Glasses:
         if "state" in command:
             return {"mic": self.emu._microphone._streaming, "camera": self.emu._camera._active,
                     "speaker": self.emu._speaker._streaming,
+                    "standby": self.emu.in_standby, "wakeup_source": self.emu._system.wakeup_source(),
+                    "standby_entries": self.emu.standby_entries,
                     "running": self.emu.is_running(), **self.emu._microphone.state()}
         if "lens" in command:
             picture = self.emu.get_framebuffer().convert("RGB")

@@ -50,14 +50,20 @@ public enum BrilliantMessageType: UInt8, Sendable {
     case cameraCapture = 0x0d
     case notice = 0x0e            // halo_app.lua reports a fault: [code][text]
     case speakerStats = 0x0f      // Halo only: 5 x UInt32 big-endian, the answer to a flush or stats request
+    case standbyEntered = 0x10    // Halo only: [charging 0/1], the glasses went to standby
     case audioLC3 = 0x11          // Halo only: [sequence][LC3 frames, 40 bytes each]
     case lensRows = 0x21          // Halo only: a whole screen of text
     case buttonSeen = 0x22        // Halo only: the phone is handling the press
     case microphoneControl = 0x30
     case speakerControl = 0x31    // Halo only: [op][volume][gain][budget]; op 0 stop, 1 start, 2 flush, 3 stats
+    /// Halo only: `[flags][rate/1000][codec][mic flags][idle s]`. Flags: bit0 sound wake,
+    /// bit1 listen on wake, bit2 now (else the idle policy; idle 0 is off).
+    case standby = 0x32
+    case wake = 0x33              // Halo only: empty; any write wakes standby
     case resetPartial = 0x7e      // Halo only: [type], drop a half-built message of that type
     /// Not a message: Halo continuation packets are `[0x01][0x7F][type][more payload]`.
     case continuation = 0x7f
+    case keepalive = 0xfe         // Halo only: [HaloWakeSource]; 0 is the standby heartbeat
 }
 
 /// What the firmware on a Halo can do, from the glasses program's READY message.
@@ -114,6 +120,11 @@ public final class BrilliantManager {
     public private(set) var connectionState: BrilliantConnectionState = .disconnected
     public private(set) var deviceType: BrilliantDeviceType = .unknown
     public private(set) var batteryLevel: Int?
+    /// Nil until glasses that can tell have said.
+    public private(set) var isCharging: Bool?
+    public private(set) var batteryUpdatedAt: Date?
+    /// Level (nil when unknown) and charging, whenever the glasses report them.
+    public var onBatteryChanged: ((Int?, Bool?) -> Void)?
     public private(set) var firmwareVersion: String?
     /// What the glasses' firmware can do. Empty until the Halo program is running.
     public private(set) var capabilities: HaloCapabilities = []
@@ -169,6 +180,20 @@ public final class BrilliantManager {
     /// Halo's speaker, for replies played on the glasses.
     public let speaker: HaloSpeaker
 
+    // MARK: Power (Halo)
+    public private(set) var powerState: HaloPowerState = .awake
+    /// When the glasses sleep by themselves. Nil (the default) is never.
+    public var standbyPolicy: HaloStandbyPolicy? { didSet { if standbyPolicy != oldValue { sendPolicy() } } }
+    /// Holds off the idle policy, as while a conversation runs.
+    public var keepsAwake = false { didSet { if keepsAwake != oldValue { sendPolicy() } } }
+    /// The glasses woke by themselves: a press, a voice, a tap, the charger or the phone.
+    public var onWake: ((HaloWakeSource) -> Void)?
+    /// The last standby heartbeat.
+    public private(set) var lastKeepalive: Date?
+    /// The glasses started their microphone on waking and nobody has asked for it
+    /// yet. Its sound waits in `takeWakeAudio()`.
+    public private(set) var micStartedByGlasses = false
+
     public static let pairingHelp = """
     The glasses refused this phone. Hold their button for 5 seconds until it chimes, then try again. \
     If that fails, open Settings > Bluetooth, tap the i beside the glasses and choose Forget This Device.
@@ -201,6 +226,8 @@ public final class BrilliantManager {
     private var lastLuaText: String?
     /// The last lens screen asked for, re-sent when the lens did not wake (NOTICE 5).
     private var lastRows: Data?
+    /// Standby blanked the lens; the next wake draws `lastRows` again.
+    private var lensBlankedByStandby = false
     private var lensRetries = 0
     private var lensRetryTask: Task<Void, Never>?
     /// Goes up with every screen asked for; a screen still waiting to go out is
@@ -210,6 +237,19 @@ public final class BrilliantManager {
     var queueFullRetryDelays: [Duration] = [.milliseconds(150), .milliseconds(300), .milliseconds(450)]
     var busyRetryDelays: [Duration] = [.milliseconds(40), .milliseconds(80), .milliseconds(120)]
     var lensRetryDelay: Duration = .milliseconds(200)
+    /// How long `enterStandby` waits for the glasses to say they sleep.
+    var standbyTimeout: Duration = .seconds(5)
+    /// How long a write waits for the glasses to wake before it goes anyway.
+    var wakeTimeout: Duration = .milliseconds(1500)
+    /// A microphone the glasses started on waking is turned off after this, unless asked for.
+    var wakeMicrophoneLimit: Duration = .seconds(5)
+    private var wakeAudio = Data()
+    private let wakeAudioLimit = 16000 * 2 * 5   // 5 seconds of 16 kHz PCM
+    private var wakeGeneration = 0
+    /// Whether the last policy or standby message asked for listen on wake.
+    private var listensOnWake = false
+    /// The glasses hold an idle policy (idle > 0). Without one nothing is sent, as before.
+    private var policyOnGlasses = false
 
     /// - Parameter restoreIdentifier: pass one only if the app has the
     ///   bluetooth-central background mode. iOS then relaunches the app for the glasses.
@@ -335,10 +375,20 @@ public final class BrilliantManager {
     private func cleanup() {
         deviceType = .unknown
         batteryLevel = nil
+        isCharging = nil
+        batteryUpdatedAt = nil
+        firmwareVersion = nil
         capabilities = []
+        powerState = .awake
+        policyOnGlasses = false
+        lastKeepalive = nil
+        micStartedByGlasses = false
+        wakeAudio = Data()
+        wakeGeneration += 1
         forgetMicrophoneStream()
         speaker.linkDropped()
         lastRows = nil
+        lensBlankedByStandby = false
         lensRetryTask?.cancel()
         lensRetryTask = nil
         lastWrite = nil
@@ -440,6 +490,8 @@ public final class BrilliantManager {
             connectionState = .ready
             problem = nil
             logEvent("Glasses program running")
+            policyOnGlasses = false   // the program that just started has none
+            sendPolicy()
         } catch {
             logEvent("Could not start the glasses program: \(error.localizedDescription)")
             if connectionState == .luaLoading {
@@ -602,7 +654,10 @@ public final class BrilliantManager {
         // A new stream starts with a new decoder: a stale one gives silence for seconds.
         // "On" while already on keeps the running stream (the glasses ignore it, or
         // restart it with MIC_END first for a new config), so its decoder stays.
-        if enabled && !microphoneAsked { micDecoder.reset() }
+        // So does a microphone the glasses started on waking.
+        if enabled && !microphoneAsked && !micStartedByGlasses { micDecoder.reset() }
+        // From here on its sound goes to onAudioData.
+        micStartedByGlasses = false
         try await send(.microphoneControl, payload)
         microphoneAsked = enabled
         logEvent("Microphone \(enabled ? "on" : "off")")
@@ -635,6 +690,116 @@ public final class BrilliantManager {
     }
 
     public var hasSpeaker: Bool { isHalo }
+
+    // MARK: - Power
+
+    /// The microphone the glasses start on waking: what `VoiceSession` asks for on
+    /// these glasses, so its later "on" keeps the running stream.
+    private var wakeMicrophone: [UInt8] {
+        capabilities.contains(.echoCancelling) ? [16, HaloMicrophoneCodec.lc3.rawValue, 0b11] : [16, 0, 0]
+    }
+
+    private var canStandby: Bool { isHalo && capabilities.contains(.standby) }
+
+    /// Tells the glasses when to sleep by themselves. Off (idle 0) while `keepsAwake`
+    /// or without a policy.
+    private func sendPolicy() {
+        guard connectionState == .ready, canStandby else { return }
+        let policy = standbyPolicy ?? HaloStandbyPolicy(soundWake: false, listenOnWake: false)
+        let idle = keepsAwake || standbyPolicy == nil ? 0 : UInt8(min(255, max(5, policy.idleAfter.components.seconds)))
+        guard idle > 0 || policyOnGlasses else { return }   // off already
+        policyOnGlasses = idle > 0
+        listensOnWake = policy.listenOnWake
+        let flags: UInt8 = (policy.soundWake ? 1 : 0) | (policy.listenOnWake ? 2 : 0)
+        Task { try? await send(.standby, Data([flags] + wakeMicrophone + [idle])) }
+    }
+
+    /// Puts the glasses to sleep now: display, microphone and speaker off. A press,
+    /// a voice (with `soundWake`) or any message from the phone wakes them.
+    public func enterStandby(soundWake: Bool = true, listenOnWake: Bool = true) async throws {
+        guard connectionState == .ready else { throw BrilliantError.notReady }
+        guard canStandby else { throw BrilliantError.notSupported }
+        guard !keepsAwake, photoWaiter == nil else { throw BrilliantError.busy }
+        if powerState == .standby { return }
+        let flags: UInt8 = 0b100 | (soundWake ? 1 : 0) | (listenOnWake ? 2 : 0)
+        listensOnWake = listenOnWake
+        try await send(.standby, Data([flags] + wakeMicrophone + [0]))
+        if powerState == .awake { powerState = .enteringStandby }
+        let deadline = ContinuousClock.now + standbyTimeout
+        while powerState == .enteringStandby, ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        guard powerState == .enteringStandby else { return }
+        powerState = .awake
+        logEvent("The glasses did not go to standby")
+        throw BrilliantError.timeout
+    }
+
+    /// The sound a microphone the glasses started on waking has sent so far, as
+    /// 16 kHz PCM, at most 5 seconds. Emptied by reading.
+    public func takeWakeAudio() -> Data {
+        defer { wakeAudio = Data() }
+        return wakeAudio
+    }
+
+    /// A write to sleeping glasses first wakes them, and waits for them to say so:
+    /// the waking write itself can be lost.
+    private func wakeForWrite() async {
+        if powerState == .standby {
+            powerState = .waking
+            logEvent("Waking the glasses")
+            let wake = Data([BrilliantMessageType.rawDataPrefix.rawValue, BrilliantMessageType.wake.rawValue, 0, 0])
+            try? await write([wake], acknowledged: true, resetType: nil)
+        }
+        let deadline = ContinuousClock.now + wakeTimeout
+        while powerState == .waking, ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        if powerState == .waking { powerState = .awake }
+    }
+
+    private func keepalive(_ code: UInt8) {
+        lastKeepalive = Date()
+        guard let source = HaloWakeSource(rawValue: code), source != .heartbeat else {
+            if powerState == .awake { powerState = .standby }   // a 0x10 went missing
+            return
+        }
+        powerState = .awake
+        micDecoder.reset()
+        logEvent("Glasses woke: \(source)")
+        if (source == .sound || source == .button) && listensOnWake && !microphoneAsked {
+            micStartedByGlasses = true
+            wakeAudio = Data()
+            wakeGeneration += 1
+            let generation = wakeGeneration
+            Task {
+                try? await Task.sleep(for: wakeMicrophoneLimit)
+                guard wakeGeneration == generation else { return }
+                wakeAudio = Data()
+                guard micStartedByGlasses else { return }
+                // The glasses stop it themselves too; this covers a lost message.
+                micStartedByGlasses = false
+                try? await setMicrophoneEnabled(false)
+            }
+        }
+        // The lens went dark for standby: show what was there.
+        if lensBlankedByStandby, let rows = lastRows {
+            lensBlankedByStandby = false
+            lensScreen &+= 1
+            Task { try? await sendLens(rows) }
+        }
+        onWake?(source)
+    }
+
+    private func heardFromMicrophone(_ pcm: Data) {
+        guard !pcm.isEmpty else { return }
+        if micStartedByGlasses {
+            wakeAudio.append(pcm)
+            if wakeAudio.count > wakeAudioLimit { wakeAudio = Data(wakeAudio.suffix(wakeAudioLimit)) }
+        } else {
+            onAudioData?(pcm)
+        }
+    }
 
     // MARK: - Camera
 
@@ -700,6 +865,7 @@ public final class BrilliantManager {
         guard isHalo else { throw BrilliantError.notSupported }
         let payload = LensLayout.payload(rows)
         lastRows = rows.isEmpty ? nil : payload
+        lensBlankedByStandby = false
         lensRetries = 0
         lensRetryTask?.cancel()
         lensRetryTask = nil
@@ -757,6 +923,7 @@ public final class BrilliantManager {
     private func send(
         _ type: BrilliantMessageType, _ payload: Data, isCurrent: (@MainActor () -> Bool)? = nil
     ) async throws {
+        if isHalo, powerState == .standby || powerState == .waking { await wakeForWrite() }
         let packets = try Self.packets(type, payload, maxWrite: transport.maxWriteLength, halo: isHalo)
         let kind: HaloSpeaker.WriteClass = switch type {
         case .lensRows: .lens
@@ -907,15 +1074,33 @@ public final class BrilliantManager {
             finishReady(.success(()))
 
         case .batteryStatus:
-            batteryLevel = payload.first.map(Int.init)
+            // [level][charging]; level 0 is unknown, so the last one stays.
+            if let level = payload.first, level > 0 { batteryLevel = Int(level) }
+            if payload.count >= 2 { isCharging = payload[payload.startIndex + 1] == 1 }
+            batteryUpdatedAt = Date()
+            onBatteryChanged?(batteryLevel, isCharging)
 
         case .audioDataNonFinal, .audioDataFinal:
-            if !payload.isEmpty { onAudioData?(payload) }
-            if type == BrilliantMessageType.audioDataFinal.rawValue { micDecoder.reset() }
+            heardFromMicrophone(payload)
+            if type == BrilliantMessageType.audioDataFinal.rawValue {
+                micDecoder.reset()
+                micStartedByGlasses = false   // the glasses stopped it
+            }
 
         case .audioLC3:
-            let pcm = micDecoder.decode(packet: payload)
-            if !pcm.isEmpty { onAudioData?(pcm) }
+            heardFromMicrophone(micDecoder.decode(packet: payload))
+
+        case .standbyEntered:
+            powerState = .standby
+            lensBlankedByStandby = true
+            if let charging = payload.first { isCharging = charging == 1 }
+            forgetMicrophoneStream()   // the glasses stopped their microphone
+            micStartedByGlasses = false
+            if speaker.isArmed { speaker.linkDropped() }   // and their speaker
+            logEvent("Glasses in standby")
+
+        case .keepalive:
+            keepalive(payload.first ?? 4)
 
         case .speakerStats:
             speaker.received(stats: payload)

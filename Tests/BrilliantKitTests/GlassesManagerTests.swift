@@ -774,4 +774,196 @@ final class GlassesManagerTests: XCTestCase {
         try await manager.show(LensLayout.message("TWO"))
         XCTAssertEqual(fake.count(of: 0x21), lens + 3)
     }
+
+    // MARK: Power
+
+    /// Glasses that can sleep, with echo cancelling (caps 0x3F).
+    private func sleepy() async -> BrilliantManager {
+        fake.inRange = [a]
+        fake.ready = [0x01, 0x0a, 2, 0x3F] + Array("0.8.35".utf8)
+        let manager = manager()
+        manager.standbyTimeout = .milliseconds(300)
+        manager.wakeTimeout = .milliseconds(150)
+        manager.wakeMicrophoneLimit = .milliseconds(200)
+        await manager.connectAndPrepare()
+        XCTAssertEqual(manager.connectionState, .ready)
+        return manager
+    }
+
+    private func lc3Frame() throws -> Data {
+        Data(try LC3Encoder().encode([Int16](repeating: 0, count: 160)))
+    }
+
+    func testBatteryTwoAndThreeBytesAndZeroKeepsTheLast() async {
+        let manager = await sleepy()
+        var reports: [String] = []
+        manager.onBatteryChanged = { reports.append("\($0.map(String.init) ?? "nil") \($1.map(String.init) ?? "nil")") }
+        fake.reply([1, 0x0c, 80])   // an older program: no charging byte
+        XCTAssertEqual(manager.batteryLevel, 80)
+        XCTAssertNil(manager.isCharging)
+        XCTAssertNotNil(manager.batteryUpdatedAt)
+        fake.reply([1, 0x0c, 0, 1])   // level unknown: the last one stays
+        XCTAssertEqual(manager.batteryLevel, 80)
+        XCTAssertEqual(manager.isCharging, true)
+        fake.reply([1, 0x0c, 55, 0])
+        XCTAssertEqual(manager.batteryLevel, 55)
+        XCTAssertEqual(manager.isCharging, false)
+        XCTAssertEqual(reports, ["80 nil", "80 true", "55 false"])
+        fake.drop()
+        XCTAssertNil(manager.isCharging)
+        XCTAssertNil(manager.batteryLevel)
+    }
+
+    func testNoPolicyMessageUnlessAskedFor() async {
+        let manager = await sleepy()
+        manager.keepsAwake = true
+        manager.keepsAwake = false
+        try? await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(fake.count(of: 0x32), 0, "an app that never set a policy sends none")
+    }
+
+    func testPolicyMessages() async {
+        let manager = await sleepy()
+        manager.standbyPolicy = HaloStandbyPolicy()
+        await until { self.fake.count(of: 0x32) == 1 }
+        // Sound wake and listen, the wake microphone LC3 with echo cancelling, 30 s.
+        XCTAssertEqual(fake.messages.last, Data([0x01, 0x32, 0x00, 0x05, 0x03, 0x10, 0x01, 0x03, 0x1E]))
+        manager.keepsAwake = true
+        await until { self.fake.count(of: 0x32) == 2 }
+        XCTAssertEqual(fake.messages.last, Data([0x01, 0x32, 0x00, 0x05, 0x03, 0x10, 0x01, 0x03, 0x00]))
+        manager.keepsAwake = false
+        await until { self.fake.count(of: 0x32) == 3 }
+        XCTAssertEqual(fake.messages.last?.last, 0x1E)
+
+        // A new program (after a drop) gets the policy again.
+        fake.drop()
+        await until { manager.connectionState == .ready }
+        await until { self.fake.count(of: 0x32) == 4 }
+        XCTAssertEqual(fake.messages.last, Data([0x01, 0x32, 0x00, 0x05, 0x03, 0x10, 0x01, 0x03, 0x1E]))
+
+        // Clamped to 5-255 s; no echo cancelling means a PCM wake microphone.
+        fake.drop()
+        fake.ready = [0x01, 0x0a, 2, 0x08] + Array("0.8.35".utf8)
+        await until { manager.connectionState == .ready }
+        manager.standbyPolicy = HaloStandbyPolicy(idleAfter: .seconds(1), soundWake: false, listenOnWake: true)
+        await until { self.fake.payloads(of: 0x32).last == [0x02, 16, 0, 0, 5] }
+        manager.standbyPolicy = nil   // off
+        await until { self.fake.payloads(of: 0x32).last == [0x00, 16, 0, 0, 0] }
+    }
+
+    func testEnterStandbyWaitsForTheGlasses() async throws {
+        let manager = await sleepy()
+        fake.onWrite = { data in
+            if data.count > 4, data[1] == 0x32, data[4] & 4 != 0 { self.fake.reply([1, 0x10, 0]) }
+        }
+        try await manager.enterStandby()
+        XCTAssertEqual(fake.messages.last, Data([0x01, 0x32, 0x00, 0x05, 0x07, 0x10, 0x01, 0x03, 0x00]))
+        XCTAssertEqual(manager.powerState, .standby)
+        XCTAssertEqual(manager.isCharging, false)
+        try await manager.enterStandby()   // already asleep: nothing more
+        XCTAssertEqual(fake.count(of: 0x32), 1)
+    }
+
+    func testEnterStandbyWithoutAnAnswerStaysAwake() async throws {
+        let manager = await sleepy()
+        do {
+            try await manager.enterStandby(soundWake: false, listenOnWake: false)
+            XCTFail("no 0x10 came")
+        } catch BrilliantError.timeout {}
+        XCTAssertEqual(manager.powerState, .awake)
+        XCTAssertEqual(fake.payloads(of: 0x32).last, [0x04, 16, 1, 3, 0])
+
+        manager.keepsAwake = true   // a conversation is running
+        do {
+            try await manager.enterStandby()
+            XCTFail("standby during a conversation")
+        } catch BrilliantError.busy {}
+    }
+
+    func testUnrequestedStandbyAndHeartbeats() async {
+        let manager = await sleepy()
+        fake.reply([1, 0x10, 1])   // the glasses' own idle policy
+        XCTAssertEqual(manager.powerState, .standby)
+        XCTAssertEqual(manager.isCharging, true)
+        XCTAssertNil(manager.lastKeepalive)
+        fake.reply([1, 0xFE, 0])
+        XCTAssertNotNil(manager.lastKeepalive)
+        XCTAssertEqual(manager.powerState, .standby)
+    }
+
+    func testButtonWakeReportsAndRedrawsTheLens() async throws {
+        let manager = await sleepy()
+        var woke: [HaloWakeSource] = []
+        manager.onWake = { woke.append($0) }
+        try await manager.show(LensLayout.message("STILL HERE"))
+        let lens = fake.count(of: 0x21)
+        fake.reply([1, 0x10, 0])
+        fake.reply([1, 0xFE, 2])
+        XCTAssertEqual(woke, [.button])
+        XCTAssertEqual(manager.powerState, .awake)
+        await until { self.fake.count(of: 0x21) == lens + 1 }   // standby blanked it
+        XCTAssertFalse(manager.micStartedByGlasses, "no policy asked to listen on wake")
+    }
+
+    func testWriteInStandbyWakesTheGlassesFirst() async throws {
+        let manager = await sleepy()
+        fake.reply([1, 0x10, 0])
+        fake.onWrite = { data in
+            if data.count > 1, data[1] == 0x33 { self.fake.reply([1, 0xFE, 4]) }
+        }
+        fake.written = []
+        try await manager.show(LensLayout.message("HELLO"))
+        XCTAssertEqual(fake.messages.map { $0[1] }, [0x33, 0x21])
+        XCTAssertEqual(fake.messages.first, Data([0x01, 0x33, 0x00, 0x00]))
+        XCTAssertEqual(manager.powerState, .awake)
+
+        // The waking write lost and no keepalive: the message still goes, a little later.
+        fake.reply([1, 0x10, 0])
+        fake.onWrite = nil
+        fake.written = []
+        let asked = ContinuousClock.now
+        try await manager.show(LensLayout.message("AGAIN"))
+        XCTAssertGreaterThanOrEqual(ContinuousClock.now - asked, .milliseconds(140))
+        XCTAssertEqual(fake.messages.map { $0[1] }, [0x33, 0x21])
+        XCTAssertEqual(manager.powerState, .awake)
+    }
+
+    func testWakeAudioWaitsForTheApp() async throws {
+        let manager = await sleepy()
+        var heard: [Data] = []
+        manager.onAudioData = { heard.append($0) }
+        manager.standbyPolicy = HaloStandbyPolicy()
+        let frame = try lc3Frame()
+
+        fake.reply([1, 0x10, 0])
+        fake.reply([1, 0xFE, 1])   // a voice woke them, and they started listening
+        XCTAssertTrue(manager.micStartedByGlasses)
+        fake.reply([1, 0x11, 0] + Array(frame + frame))
+        XCTAssertEqual(heard, [], "nobody asked for the microphone yet")
+        XCTAssertEqual(manager.takeWakeAudio().count, 640)
+        XCTAssertEqual(manager.takeWakeAudio().count, 0)
+
+        // The app takes over: the running stream is kept (packet 1 lost is concealed).
+        manager.haloMicrophoneCodec = .lc3
+        manager.haloMicrophoneEchoCancelling = true
+        try await manager.setMicrophoneEnabled(true)
+        XCTAssertFalse(manager.micStartedByGlasses)
+        fake.reply([1, 0x11, 2] + Array(frame))
+        XCTAssertEqual(heard.map(\.count), [(2 + 1) * 320], "a reset decoder would not conceal the lost packet")
+        let mics = fake.count(of: 0x30)
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertEqual(fake.count(of: 0x30), mics, "the app's microphone is not turned off")
+    }
+
+    func testUnclaimedWakeMicrophoneIsTurnedOff() async throws {
+        let manager = await sleepy()
+        manager.standbyPolicy = HaloStandbyPolicy()
+        fake.reply([1, 0x10, 0])
+        fake.reply([1, 0xFE, 2])
+        XCTAssertTrue(manager.micStartedByGlasses)
+        fake.reply([1, 0x11, 0] + Array(try lc3Frame()))
+        await until { self.fake.payloads(of: 0x30).last?.first == 0 }   // off, after 0.2 s here
+        XCTAssertFalse(manager.micStartedByGlasses)
+        XCTAssertEqual(manager.takeWakeAudio().count, 0, "the unclaimed sound is dropped")
+    }
 }

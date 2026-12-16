@@ -25,6 +25,10 @@ public struct VoiceSessionConfig {
     public var replyOutput: ReplyOutput
     /// The conversation ends by itself after this much quiet.
     public var silenceLimit: TimeInterval
+    /// When set, the conversation ends quietly (`.noSpeech`) if nobody has said
+    /// anything this long after Gemini connected, as after a sound woke the glasses
+    /// and it was not someone talking to them.
+    public var endsWithoutSpeechAfter: TimeInterval?
 
     public init(
         apiKey: String,
@@ -36,7 +40,8 @@ public struct VoiceSessionConfig {
         searchesWeb: Bool = false,
         speaksReplies: Bool = true,
         replyOutput: ReplyOutput = .automatic,
-        silenceLimit: TimeInterval = 60
+        silenceLimit: TimeInterval = 60,
+        endsWithoutSpeechAfter: TimeInterval? = nil
     ) {
         self.apiKey = apiKey
         self.voice = voice
@@ -48,6 +53,7 @@ public struct VoiceSessionConfig {
         self.speaksReplies = speaksReplies
         self.replyOutput = replyOutput
         self.silenceLimit = silenceLimit
+        self.endsWithoutSpeechAfter = endsWithoutSpeechAfter
     }
 }
 
@@ -56,6 +62,8 @@ public enum VoiceSessionEnd: Equatable, Sendable {
     /// The user said they were done and the model understood.
     case assistant
     case silence
+    /// Nobody spoke within `endsWithoutSpeechAfter`. Ends quietly, with nothing on the lens.
+    case noSpeech
     case failed(String)
 }
 
@@ -121,6 +129,9 @@ public final class VoiceSession {
     /// The latest words of the reply to what the user last said. Nil until there are some.
     private var repliedAt: Date?
     private var glassesLostAt: Date?
+    /// When Gemini first connected in this conversation, and whether the user has said anything.
+    private var connectedAt: Date?
+    private var heardSpeech = false
 
     private var pager = LensPager()
     private var lensMessage: (text: String, until: Date)?
@@ -180,6 +191,8 @@ public final class VoiceSession {
         replyIsArriving = false
         repliedAt = nil
         glassesLostAt = nil
+        connectedAt = nil
+        heardSpeech = false
         isMuted = false
         unsentAudio = Data()
         pager = LensPager()
@@ -194,6 +207,11 @@ public final class VoiceSession {
 
         do {
             if let glasses {
+                // Held off while the conversation runs.
+                glasses.keepsAwake = true
+                // A voice that woke the glasses has been recorded since the wake.
+                let wokeListening = glasses.micStartedByGlasses
+                unsentAudio = glasses.takeWakeAudio()
                 // The microphone first, so nothing said while the speaker opens is lost.
                 try await startGlassesMicrophone(glasses)
                 guard isActive, sessionID == id else { return }
@@ -207,7 +225,8 @@ public final class VoiceSession {
                     } catch {
                         log("No sound: \(error.localizedDescription)")
                     }
-                    await openGlassesSpeaker(glasses)
+                    // The glasses already played their tone when they started listening.
+                    await openGlassesSpeaker(glasses, cue: !wokeListening)
                 }
             } else {
                 guard await requestMicrophonePermission() else { throw VoiceSessionError.microphonePermissionDenied }
@@ -285,12 +304,15 @@ public final class VoiceSession {
                 try? await glasses.clearDisplay()
             }
         }
+        // The glasses may sleep again once idle (after the microphone went off).
+        if !isActive { glasses?.keepsAwake = false }   // unless a new conversation already began
         await gemini.disconnect()
         onEnd?(reason)
     }
 
     private func connected() {
         isConnected = true
+        if connectedAt == nil { connectedAt = Date() }
         notice = nil
         lensMessage = nil
         lastActivity = Date()
@@ -396,6 +418,7 @@ public final class VoiceSession {
 
     private func heardUser(_ text: String) {
         lastActivity = Date()
+        heardSpeech = true
         if pager.isFinished { pager.clear() }
         if !endAfterReply { repliedAt = nil }
         onInputTranscript?(text)
@@ -452,7 +475,7 @@ public final class VoiceSession {
 
     /// Opens the glasses' speaker stream and plays the listening cue through it.
     /// When it cannot open, replies and the cue go to the iPhone.
-    private func openGlassesSpeaker(_ glasses: BrilliantManager) async {
+    private func openGlassesSpeaker(_ glasses: BrilliantManager, cue: Bool = true) async {
         guard replyRoute == .glasses else { return }
         let id = sessionID
         glasses.speaker.onDrained = { [weak self] in self?.speakerDrained() }
@@ -468,7 +491,7 @@ public final class VoiceSession {
             if glasses.connectionState == .ready, glasses.speaker.isArmed { await glasses.speaker.disarm() }
             return
         }
-        guard !isMuted else { return }
+        guard !isMuted, cue else { return }
         if replyRoute == .glasses {
             glasses.speaker.playCue(.listening)
         } else if audio.isRunning {
@@ -598,6 +621,11 @@ public final class VoiceSession {
         }
         if now.timeIntervalSince(lastActivity) > config.silenceLimit {
             await end(.silence)
+            return
+        }
+        if let limit = config.endsWithoutSpeechAfter, !heardSpeech, let connectedAt,
+           !isSpeaking, !replyIsArriving, now.timeIntervalSince(connectedAt) > limit {
+            await end(.noSpeech)
             return
         }
         if !isConnected, notice == nil, now.timeIntervalSince(lastActivity) > 4 {

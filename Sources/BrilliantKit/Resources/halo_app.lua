@@ -1,6 +1,7 @@
 -- The program BrilliantKit runs on Halo. The phone decides everything; this
 -- draws rows, streams the microphone, takes one photo when asked and reports
--- the button. Written against halo-firmware 0.8.33. Frame uses its own program.
+-- the button, and sleeps in standby when idle. Written against halo-firmware
+-- 0.8.33. Frame uses its own program.
 --
 -- Phone to glasses: [type][size hi][size lo][payload], usually in one Bluetooth
 -- write. A longer message goes on in [0x7F][type][more payload] writes.
@@ -18,6 +19,7 @@ local PHOTO_DATA, PHOTO_END = 0x07, 0x08
 local BUTTON, READY, BATTERY, NOTICE = 0x09, 0x0a, 0x0c, 0x0e
 local TAKE_PHOTO, SCREEN, BUTTON_SEEN, MIC = 0x0d, 0x21, 0x22, 0x30
 local SPEAKER, SPEAKER_STATS = 0x31, 0x0f
+local STANDBY, WAKE, STANDBY_ENTERED, KEEPALIVE = 0x32, 0x33, 0x10, 0xfe
 local RESET_PARTIAL, CONT = 0x7e, 0x7f
 
 local NOTICE_PHOTO_FAILED, NOTICE_MIC_LOST, NOTICE_STOPPED, NOTICE_SPEAKER_FAILED, NOTICE_LENS = 1, 2, 3, 4, 5
@@ -25,6 +27,15 @@ local QUALITY = { [0] = 'VERY_LOW', 'LOW', 'MEDIUM', 'HIGH', 'VERY_HIGH' }
 local COLORS = { [0] = 0xFFFFFF, 0x4DD2FF, 0xFFB000, 0xFF5050, 0x9A9A9A }
 local ROW_HEIGHT = 20
 local LC3_FRAME = 40 -- bytes in one 10 ms LC3 frame at 16 kHz and 32 kbps
+
+-- Standby. Tests shorten the times through globals; rawget keeps a strict _G happy.
+local AAD_DB, AAD_QUIET_MS = 85, 1000 -- a sound this loud wakes the glasses, after this much quiet
+local HEARTBEAT = rawget(_G, 'HALO_HEARTBEAT') or 15 -- seconds between keepalives in standby
+local BATTERY_EVERY = rawget(_G, 'HALO_BATTERY_EVERY') or 120
+local PHONE_GONE_STANDBY = rawget(_G, 'HALO_PHONE_GONE') or 10 -- seconds without a phone
+local WAKE_MIC_LIMIT = rawget(_G, 'HALO_WAKE_MIC') or 5 -- a microphone started on waking stops itself
+local ARM_SETTLE, DISARM_SETTLE, EARLY_AAD = 0.25, 0.35, 1.0
+local WAKE_CODE = { timeout = 0, microphone = 1, button = 2 } -- anything else is 4; 'imu' is a heartbeat
 
 local inbox, outbox = {}, {}
 local partials = {} -- [type] = { size, data, give_up }: half a message, one per type
@@ -37,6 +48,12 @@ local speaker_on, speaker_cfg = false, nil
 local photo = nil
 local press_deadline, message_until = nil, nil
 local connected = true
+local ignore_presses_until, next_battery, next_charge_check, was_charging = nil, 0, 0, false
+-- The idle policy (STANDBY with bit2 clear): standby after idle_after seconds with nothing going on.
+local idle_after, sound_wake_wanted, listen_on_wake_wanted, last_activity = 0, false, false, 0
+local mic_wanted = { rate = 16000, codec = 0, flags = 0 } -- the microphone a wake starts
+local wake_mic_until = nil
+local unlinked_since = nil
 
 -- Halo raises a break once, in the innermost pcall. Hand it on so the phone
 -- gets the command line back.
@@ -362,11 +379,110 @@ local function pump_photo()
     end
 end
 
+-- Power -----------------------------------------------------------------
+
+local function charging()
+    if not frame.battery_charging then return false end
+    local ok, c = try(frame.battery_charging)
+    return ok and c == true
+end
+
+-- [level 0-100][charging 0/1]; level 0 means unknown.
+local function send_battery()
+    local ok, level = try(frame.battery_level)
+    level = (ok and type(level) == 'number') and math.max(0, math.min(100, math.floor(level))) or 0
+    was_charging = charging()
+    send(string.char(BATTERY, level, was_charging and 1 or 0), 0.5)
+end
+
+local function disarm_aad()
+    if frame.microphone.aad_callback then try(frame.microphone.aad_callback, nil) end
+end
+
+-- The callback does nothing: the sound wakes standby, and that is all it is for.
+local function arm_aad()
+    if frame.microphone.aad_callback then try(frame.microphone.aad_callback, function() end, AAD_DB, AAD_QUIET_MS) end
+end
+
+-- Sleeps until a press, a sound (when asked), the phone, or the charger, saying
+-- so to the phone every HEARTBEAT seconds. Everything is off while it sleeps.
+local function standby(sound_wake, listen_on_wake)
+    if not frame.standby then return end
+    disarm_aad() -- before the microphone stops: its teardown can set it off
+    if mic_on then stop_mic() end -- always: the firmware leaks memory otherwise
+    wake_mic_until = nil
+    stop_speaker()
+    if photo then end_photo() end
+    blank_lens()
+    message_until, press_deadline, partials = nil, nil, {}
+    send(string.char(STANDBY_ENTERED, charging() and 1 or 0), 1)
+    local last_battery = now()
+    while true do
+        local plugged = charging()
+        disarm_aad()
+        if sound_wake and not plugged then -- no sound wake on the charger
+            frame.sleep(DISARM_SETTLE)
+            arm_aad()
+            frame.sleep(ARM_SETTLE)
+        end
+        -- Callbacks ran during the settle sleeps: a message or a press then wakes it
+        -- as it would have from standby. A message is kept; taps do not wake.
+        local pressed = false
+        for _, code in ipairs(outbox) do pressed = pressed or code <= 3 end
+        local src
+        if #inbox > 0 then
+            src = 'ble'
+        elseif pressed then
+            src = 'button'
+        else
+            outbox = {}
+            local t0 = now()
+            if not try(frame.standby, HEARTBEAT) then -- a break raises from here, through try
+                -- It did not sleep, so wakeup_source() is stale and the loop would spin: stay awake.
+                disarm_aad()
+                last_activity = now()
+                return
+            end
+            src = frame.wakeup_source and frame.wakeup_source() or 'unknown'
+            if src == 'microphone' and now() - t0 < EARLY_AAD then
+                src = nil -- the microphone settling, not a voice: sleep again
+            end
+        end
+        if src == 'timeout' or src == 'imu' then
+            if frame.bluetooth.is_connected() then
+                send(string.char(KEEPALIVE, 0), 0.5)
+                if now() - last_battery >= BATTERY_EVERY or plugged ~= was_charging then
+                    send_battery()
+                    last_battery = now()
+                end
+            end
+        elseif src then
+            disarm_aad()
+            local code = WAKE_CODE[src] or 4
+            outbox = {} -- presses queued while asleep, the waking one among them
+            if code == 2 then ignore_presses_until = now() + 0.5 end
+            send(string.char(KEEPALIVE, code), 1)
+            if listen_on_wake and (code == 1 or code == 2) and frame.bluetooth.is_connected() then
+                -- Never quiet: the tone tells the wearer the microphone is on.
+                start_mic(mic_wanted.rate, mic_wanted.codec, mic_wanted.flags & 3, 0.25)
+                if mic_on then wake_mic_until = now() + WAKE_MIC_LIMIT end
+            end
+            next_battery = 0 -- a fresh report after every wake
+            last_activity = now() -- the idle policy counts from the wake
+            return
+        end
+    end
+end
+
 -- Events ----------------------------------------------------------------
 
 -- Callbacks run between any two instructions, so they only queue.
+-- The press that woke the glasses is not also a press.
 local function queue_button(code)
-    return function() outbox[#outbox + 1] = code end
+    return function()
+        if ignore_presses_until and now() < ignore_presses_until then return end
+        outbox[#outbox + 1] = code
+    end
 end
 
 local function handle(kind, payload)
@@ -374,6 +490,7 @@ local function handle(kind, payload)
         message_until = nil
         draw(parse_rows(payload))
     elseif kind == MIC then
+        wake_mic_until = nil -- the phone has taken over a microphone started on waking
         if payload:byte(1) == 1 then
             -- [on][rate/1000][codec][flags]; the two-byte form is PCM without echo cancelling
             start_mic(payload:byte(2) == 8 and 8000 or 16000, payload:byte(3) or 0, payload:byte(4) or 0, 0)
@@ -398,7 +515,20 @@ local function handle(kind, payload)
         elseif op == 3 then
             send_speaker_stats()
         end
+    elseif kind == STANDBY then
+        -- [flags: bit0 sound wake, bit1 listen on wake, bit2 now][rate/1000][codec][mic flags][idle s]
+        local flags = payload:byte(1) or 0
+        mic_wanted = { rate = payload:byte(2) == 8 and 8000 or 16000, codec = payload:byte(3) or 0,
+                       flags = payload:byte(4) or 0 }
+        sound_wake_wanted = flags & 1 == 1
+        if flags & 4 == 4 then
+            standby(flags & 1 == 1, flags & 2 == 2)
+        else
+            idle_after = payload:byte(5) or 0
+            listen_on_wake_wanted = flags & 2 == 2
+        end
     end
+    -- WAKE needs nothing: any write wakes standby
 end
 
 -- One Bluetooth write. A first packet is [type][size hi][size lo][payload];
@@ -460,9 +590,11 @@ local function step()
     connected = linked
 
     while #inbox > 0 do
+        last_activity = now()
         receive(table.remove(inbox, 1))
     end
 
+    if #outbox > 0 then last_activity = now() end
     while #outbox > 0 do
         local code = table.remove(outbox, 1)
         if linked and send(string.char(BUTTON, code), 1) then
@@ -481,14 +613,25 @@ local function step()
         blank_lens()
     end
 
+    if wake_mic_until and now() > wake_mic_until then
+        wake_mic_until = nil -- nobody asked for it in time
+        stop_mic()
+    end
     if mic_on then pump_mic() end
     if photo then pump_photo() end
-end
 
-local function send_battery()
-    local ok, level = try(frame.battery_level)
-    if ok and level then
-        send(string.char(BATTERY, math.max(0, math.min(100, math.floor(level)))), 0.5)
+    if mic_on or speaker_on or photo then last_activity = now() end
+    if linked then
+        unlinked_since = nil
+        if idle_after > 0 and now() - last_activity > idle_after then
+            standby(sound_wake_wanted, listen_on_wake_wanted)
+        end
+    else
+        unlinked_since = unlinked_since or now()
+        if now() - unlinked_since > PHONE_GONE_STANDBY and not mic_on and not photo then
+            standby(false, false)
+            unlinked_since = now()
+        end
     end
 end
 
@@ -529,13 +672,17 @@ local function run()
     lens_on = false
     blank_lens()
     send(string.char(READY, PROTOCOL, capabilities()) .. tostring(frame.FIRMWARE_VERSION), 2)
+    last_activity = now()
 
-    local next_battery = 0
     while true do
         step()
+        if connected and now() > next_charge_check then
+            next_charge_check = now() + 2
+            if charging() ~= was_charging then next_battery = 0 end -- plugged in or out: say so now
+        end
         if connected and now() > next_battery then
             send_battery()
-            next_battery = now() + 60
+            next_battery = now() + BATTERY_EVERY
         end
         if mic_on or photo then
             frame.sleep(0.004)
@@ -548,6 +695,7 @@ end
 -- However it ends, nothing is left listening, looking or lit.
 local ok, err = pcall(run)
 pcall(forget_callbacks)
+pcall(disarm_aad)
 pcall(frame.microphone.stop)
 if frame.speaker then pcall(frame.speaker.stop) end
 pcall(frame.camera.power_save, true)

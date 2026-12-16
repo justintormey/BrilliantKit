@@ -529,4 +529,58 @@ final class VirtualHaloTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(Date().timeIntervalSince(asked), 2.4, "the photo did not wait for the reply")
         XCTAssertEqual(photos.count, 1)
     }
+
+    // MARK: Standby
+
+    func testIdleStandbyThenSoundWakeStartsListening() async throws {
+        await connect()
+        var woke: [HaloWakeSource] = []
+        manager.onWake = { woke.append($0) }
+        manager.standbyPolicy = HaloStandbyPolicy(idleAfter: .seconds(5))   // the shortest
+        try await startTalking()
+        try await Task.sleep(for: .seconds(1))
+        let state = try await halo(["state": true])
+        XCTAssertEqual(state["standby"] as? Bool, false, "asleep during a conversation")
+        await session.end()
+
+        // The glasses count the idle time themselves: nothing on the phone does.
+        let ended = Date()
+        try await until("the glasses went to standby", seconds: 12) {
+            (try await self.halo(["state": true])["standby"] as? Bool) == true
+        }
+        XCTAssertGreaterThanOrEqual(Date().timeIntervalSince(ended), 4.5)
+        try await until("the phone heard") { self.manager.powerState == .standby }
+
+        try await Task.sleep(for: .milliseconds(1100))   // sooner is the microphone settling
+        let mark = try await events().count
+        _ = try await halo(["aad": 95])
+        try await until("woke for a voice") { woke == [.sound] }
+        XCTAssertEqual(manager.powerState, .awake)
+        try await until("listening since the wake") { (try await self.halo(["state": true])["mic"] as? Bool) == true }
+        XCTAssertTrue(manager.micStartedByGlasses)
+
+        let before = try await gemini(["log": true])["audio_bytes"] as? Int ?? 0
+        _ = try await halo(["mic": try lc3Sound(frames: 100).lc3.base64EncodedString()])   // said straight after the wake
+        try await Task.sleep(for: .milliseconds(500))
+        try await session.start(config: VoiceSessionConfig(
+            apiKey: "test", systemInstruction: "test", glasses: manager, endsWithoutSpeechAfter: 30
+        ))
+        try await until("the words said after the wake reached Gemini") {
+            (try await self.gemini(["log": true])["audio_bytes"] as? Int ?? 0) >= before + 32000 - 640
+        }
+        XCTAssertFalse(manager.micStartedByGlasses)
+        let mic = try await events().dropFirst(mark).filter { $0.hasPrefix("mic") }
+        XCTAssertEqual(mic, ["mic_start"], "the conversation kept the microphone the wake started")
+    }
+
+    func testNoSpeechEndsQuietly() async throws {
+        await connect()
+        try await session.start(config: VoiceSessionConfig(
+            apiKey: "test", systemInstruction: "test", glasses: manager, endsWithoutSpeechAfter: 1
+        ))
+        try await until("ended", seconds: 5) { self.ended == [.noSpeech] }
+        try await until("lens dark") { (try await self.halo(["lens": true])["lit"] as? Int) == 0 }
+        try await until("microphone off") { (try await self.halo(["state": true])["mic"] as? Bool) == false }
+        XCTAssertFalse(manager.keepsAwake)
+    }
 }

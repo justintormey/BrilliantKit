@@ -19,6 +19,7 @@ BUTTON, READY, BATTERY, NOTICE = 9, 0x0A, 0x0C, 0x0E
 TAKE_PHOTO, SCREEN, BUTTON_SEEN, MIC = 0x0D, 0x21, 0x22, 0x30
 RESET_PARTIAL, CONT = 0x7E, 0x7F
 SPEAKER, SPEAKER_STATS = 0x31, 0x0F
+STANDBY, WAKE, STANDBY_ENTERED, KEEPALIVE = 0x32, 0x33, 0x10, 0xFE
 
 
 def message(kind, payload=b""):
@@ -621,3 +622,252 @@ def test_speaker_stats_answer_without_stats_function(tmp_path):
         ("ble_bytes", "ble_rejected_bytes", "frames_decoded", "frames_plc", "bytes_misaligned"), 0)
     assert h.emu._speaker._streaming
     finish(h)
+
+
+# Standby ----------------------------------------------------------------
+
+FAST = "HALO_HEARTBEAT = 0.2\nHALO_BATTERY_EVERY = 0.5\nHALO_PHONE_GONE = 0.5\n"
+LC3_AEC = message(MIC, bytes([1, 16, 1, 3]))
+
+
+def standby_now(sound=True, listen=True):
+    """STANDBY with bit2 set; the wake microphone is LC3 with echo cancelling."""
+    return message(STANDBY, bytes([4 | sound | listen << 1, 16, 1, 3, 0]))
+
+
+def idle_policy(seconds, sound=False, listen=False):
+    return message(STANDBY, bytes([sound | listen << 1, 16, 1, 3, seconds]))
+
+
+def keepalives(h, code):
+    return [p for p in h.sent(KEEPALIVE) if p[1] == code]
+
+
+def asleep(h, seconds=3.0):
+    return until(lambda: h.emu.in_standby, seconds)
+
+
+def aad_armed(h):
+    # A bool, never the Lua function: printing that from a failed assert waits
+    # for the Lua thread, which is asleep in standby.
+    return h.emu._microphone._aad_cb is not None
+
+
+def test_standby_stops_everything_and_reports(halo):
+    halo.send(LC3_AEC)
+    halo.send(SPEAKER_START)
+    halo.send(screen((60, 60, 0, "ON THE LENS")))
+    assert until(lambda: halo.emu._microphone._streaming and halo.emu._speaker._streaming and halo.lit())
+    halo.send(standby_now())
+    assert asleep(halo)
+    assert halo.sent(STANDBY_ENTERED) == [bytes([STANDBY_ENTERED, 0])]
+    assert halo.sent(MIC_END)
+    assert not halo.emu._microphone._streaming
+    assert not halo.emu._speaker._streaming
+    assert halo.emu._display._suspended is True and not halo.lit()
+    assert aad_armed(halo)  # listening for a voice
+
+
+def test_sound_wake(halo):
+    halo.send(standby_now())
+    assert asleep(halo)
+    time.sleep(1.1)  # sooner than 1 s is the microphone settling
+    halo.emu.inject_aad(95)
+    assert until(lambda: keepalives(halo, 1))
+    assert until(lambda: halo.emu._microphone._streaming)
+    mic = halo.emu._microphone.state()
+    assert mic["encoder"] == "lc3" and mic["aec"] and mic["voice"]
+    assert halo.emu._sound.tones == [7]  # never quiet: the wearer hears the microphone go on
+    assert not aad_armed(halo)
+    assert not halo.emu.in_standby
+
+
+def test_wake_mic_stops_itself_after_5s(tmp_path):
+    h = Halo(tmp_path, globals_lua="HALO_WAKE_MIC = 0.5")
+    h.send(standby_now(sound=False))
+    assert asleep(h)
+    h.emu.inject_button_single()  # a button wake listens too
+    assert until(lambda: keepalives(h, 2))
+    assert until(lambda: h.emu._microphone._streaming)
+    assert until(lambda: not h.emu._microphone._streaming, 2)  # nobody asked for it
+    assert h.sent(MIC_END)
+    finish(h)
+
+
+def test_mic_on_after_wake_keeps_it(tmp_path):
+    h = Halo(tmp_path, globals_lua="HALO_WAKE_MIC = 0.5")
+    h.send(standby_now(sound=False))
+    assert asleep(h)
+    h.emu.inject_button_single()
+    assert until(lambda: h.emu._microphone._streaming)
+    starts = h.emu._microphone.starts
+    h.send(message(MIC, bytes([1, 16, 1, 3 | 4])))  # the same microphone, as VoiceSession asks for it
+    time.sleep(1.2)
+    assert h.emu._microphone._streaming
+    assert h.emu._microphone.starts == starts  # the running stream was kept, not restarted
+    assert not h.sent(MIC_END)
+    finish(h)
+
+
+def test_idle_policy_standby_after_idle_not_while_busy(halo):
+    entered = lambda: len(halo.sent(STANDBY_ENTERED))
+    asked = time.monotonic()
+    halo.send(idle_policy(1))
+    assert asleep(halo)
+    assert time.monotonic() - asked >= 1
+    assert entered() == 1
+
+    for busy, done in ((message(MIC, b"\x01\x10"), message(MIC, b"\x00")),
+                       (SPEAKER_START, message(SPEAKER, b"\x00"))):
+        halo.send(message(WAKE))
+        assert until(lambda: not halo.emu.in_standby)
+        halo.send(busy)
+        count = entered()
+        time.sleep(2)
+        assert entered() == count and not halo.emu.in_standby  # no standby while busy
+        halo.send(done)
+        assert until(lambda: entered() == count + 1, 3)
+
+    halo.send(message(WAKE))
+    assert until(lambda: not halo.emu.in_standby)
+    count = entered()
+    halo.send(idle_policy(0))  # off
+    time.sleep(2)
+    assert entered() == count and not halo.emu.in_standby
+
+
+def test_standby_failure_stays_awake(tmp_path):
+    # wakeup_source() still says 'timeout' from before, as it would on the glasses.
+    h = Halo(tmp_path, globals_lua="frame.standby = function() print('standby tried') error('failed to enter standby') end",
+             before_start=lambda emu: emu.set_wakeup_source("timeout"))
+    h.send(standby_now(sound=False))
+    assert until(lambda: h.sent(STANDBY_ENTERED))
+    time.sleep(1)
+    assert h.printed.count("standby tried") == 1  # no loop: it stays awake
+    assert len(h.sent(STANDBY_ENTERED)) == 1
+    assert not aad_armed(h)
+    h.emu.inject_button_single()
+    assert until(lambda: h.sent(BUTTON))  # still answering
+    finish(h)
+
+
+def test_quiet_sound_does_not_wake(halo):
+    halo.send(standby_now())
+    assert asleep(halo)
+    time.sleep(1.1)
+    halo.emu.inject_aad(70)  # below the 85 dB threshold
+    time.sleep(0.5)
+    assert halo.emu.in_standby
+    assert not [p for p in halo.sent(KEEPALIVE) if p[1] != 0]
+
+
+def test_early_sound_does_not_wake(halo):
+    halo.send(standby_now())
+    assert asleep(halo)
+    halo.emu.inject_aad(95)  # straight after going to sleep: the microphone settling
+    assert until(lambda: halo.emu.standby_entries >= 2)  # back to sleep
+    assert asleep(halo)
+    assert not keepalives(halo, 1)
+    assert not halo.emu._microphone._streaming
+
+
+def test_heartbeat_and_battery_in_standby(tmp_path):
+    h = Halo(tmp_path, globals_lua=FAST)
+    h.send(standby_now(sound=False))
+    assert asleep(h)
+    reports = len(h.sent(BATTERY))
+    assert until(lambda: len(keepalives(h, 0)) >= 3, 2)
+    assert until(lambda: len(h.sent(BATTERY)) > reports, 1.5)  # every 0.5 s here
+    assert h.emu.in_standby or until(lambda: h.emu.in_standby)
+    assert not [p for p in h.sent(KEEPALIVE) if p[1] != 0]
+    h.emu.set_battery_charging(True)
+    assert until(lambda: h.sent(BATTERY)[-1][2] == 1, 1)
+    finish(h)
+
+
+def test_button_wake_is_not_also_a_press(halo):
+    halo.send(standby_now(sound=False, listen=False))
+    assert asleep(halo)
+    halo.emu.inject_button_single()
+    assert until(lambda: keepalives(halo, 2))
+    halo.emu.inject_button_single()  # the same press, delivered again after the wake
+    time.sleep(0.6)
+    assert not halo.sent(BUTTON)
+    assert not halo.emu._microphone._streaming  # listen on wake was off
+    halo.emu.inject_button_single()  # a press after that counts
+    assert until(lambda: halo.sent(BUTTON))
+
+
+def test_no_sound_wake_on_charger(halo):
+    halo.emu.set_battery_charging(True)
+    halo.send(standby_now())
+    assert asleep(halo)
+    assert halo.sent(STANDBY_ENTERED) == [bytes([STANDBY_ENTERED, 1])]
+    assert not aad_armed(halo)
+    time.sleep(1.1)
+    halo.emu.inject_aad(100)
+    time.sleep(0.5)
+    assert halo.emu.in_standby
+
+
+def test_break_in_standby_leaves_nothing_on(tmp_path):
+    printed = []
+    emu = HaloEmulator(tmp_path, print_handler=printed.append)
+    emu.load_file(APP)
+    emu.start(boot(tmp_path, """
+        frame.standby = function() error('interrupted', 0) end
+        require('halo_app')
+        print('command line')
+    """))
+    sent = lambda kind: [p for p in emu.get_bluetooth_sent() if p and p[0] == kind]
+    assert until(lambda: sent(READY)), printed
+    emu.inject_bluetooth_data(LC3_AEC)
+    emu.inject_bluetooth_data(SPEAKER_START)
+    assert until(lambda: emu._microphone._streaming and emu._speaker._streaming)
+    emu.inject_bluetooth_data(standby_now())
+    assert until(lambda: "command line" in printed, 5), printed
+    assert emu._microphone._aad_cb is None  # the program has ended: nothing waits on Lua
+    assert not emu._microphone._streaming and not emu._speaker._streaming
+    assert emu._bluetooth._receive_cb is None
+    assert not [n for n in sent(NOTICE) if n[1] == 3]
+    assert not [p for p in printed if "global" in p], printed
+    emu.stop()
+
+
+def test_battery_three_bytes_and_on_charge_change(halo):
+    assert until(lambda: halo.sent(BATTERY))
+    assert halo.sent(BATTERY)[0] == bytes([BATTERY, 85, 0])
+    halo.emu.set_battery_level(40)
+    halo.emu.set_battery_charging(True)
+    assert until(lambda: halo.sent(BATTERY)[-1] == bytes([BATTERY, 40, 1]), 3)  # at once, not in 2 minutes
+
+
+def test_phone_gone_goes_to_standby_after_10s(tmp_path):
+    h = Halo(tmp_path, globals_lua="HALO_PHONE_GONE = 0.5")
+    h.send(LC3_AEC)
+    assert until(lambda: h.emu._microphone._streaming)
+    h.emu.set_bluetooth_connected(False)
+    assert asleep(h, 3)
+    assert not aad_armed(h)  # no sound wake without a phone
+    assert not h.emu._microphone._streaming
+    h.emu.set_bluetooth_connected(True)  # the phone comes back: that wakes it
+    assert until(lambda: keepalives(h, 4))
+    assert not h.emu.in_standby
+    finish(h)
+
+
+def test_wake_message_wakes_standby(halo):
+    halo.send(standby_now(sound=False))
+    assert asleep(halo)
+    halo.send(message(WAKE))
+    assert until(lambda: keepalives(halo, 4))
+    halo.send(screen((60, 60, 0, "AWAKE")))
+    assert until(halo.lit)
+
+
+def test_wake_for_a_message_sent_while_settling(halo):
+    halo.send(standby_now())  # sound wake: 0.6 s of settling before it sleeps
+    assert until(lambda: halo.sent(STANDBY_ENTERED))
+    halo.send(screen((60, 60, 0, "STRAIGHT AWAY")))
+    assert until(lambda: keepalives(halo, 4))
+    assert until(halo.lit)  # the message was kept, not lost

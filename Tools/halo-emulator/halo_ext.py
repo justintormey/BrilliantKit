@@ -16,6 +16,12 @@ detail these tests need. Used by bridge.py and test_halo_app.py.
   runs, a thread plays one frame per 10 ms out of the ring into
   `speaker_received`; an empty ring plays a silence block. stop() empties the
   ring. stats() reports these counters.
+- Standby: `inject_aad(level_db)` is a sound for the microphone's activity
+  detector. In standby it wakes the glasses with 'microphone' only when a
+  callback is set and the sound reaches its threshold (else it is dropped);
+  awake, it calls the callback. `in_standby` and `standby_entries` say
+  whether the program is inside frame.standby() and how often it went in.
+  A phone connecting wakes standby with 'ble', as on firmware.
 """
 from __future__ import annotations
 
@@ -25,12 +31,18 @@ from typing import Any
 
 from halo_emulator import HaloEmulator
 from halo_emulator.display import DisplayBuffer
+from halo_emulator.event_queue import Event
+from halo_emulator.stubs import system as system_stubs
 from halo_emulator.stubs._lua import opt_integer
 from halo_emulator.stubs.microphone import MicrophoneStub
 from halo_emulator.stubs.sound import SoundStub
 from halo_emulator.stubs.speaker import SpeakerStub
+from halo_emulator.stubs.system import EmulatorStopException, SystemStub, call_protected
 
 SPEAKER_RING = 8192  # bytes, CONFIG_HALO_SPEAKER_BLE_RING_SIZE
+
+# The firmware drains the activity detector after the button and taps.
+system_stubs._SOURCE_ORDER.setdefault("aad", 3)
 
 
 class ExtMicrophoneStub(MicrophoneStub):
@@ -39,6 +51,7 @@ class ExtMicrophoneStub(MicrophoneStub):
         super().__init__()
         self._lc3_frame_bytes = 0
         self.starts = 0
+        self.aad_threshold, self.aad_silent_period = 90, 1000
 
     def start(self, cfg: Any = None) -> None:
         super().start(cfg)
@@ -56,9 +69,59 @@ class ExtMicrophoneStub(MicrophoneStub):
             self._events.append("mic_stop")
         super().stop()
 
+    def aad_callback(self, func: Any = None, threshold: Any = None, silent_period: Any = None) -> None:
+        super().aad_callback(func, threshold, silent_period)
+        if self._aad_cb is not None:
+            self.aad_threshold = opt_integer(threshold, 90)
+            self.aad_silent_period = opt_integer(silent_period, 1000)
+
     def state(self) -> dict:
         return {"encoder": "lc3" if self._use_lc3 else "pcm", "aec": self._aec,
                 "voice": self._voice, "gain": self._gain}
+
+
+class ExtSystemStub(SystemStub):
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.in_standby = False
+        self.standby_entries = 0
+
+    def standby(self, seconds: Any = None) -> None:
+        self.standby_entries += 1
+        self.in_standby = True
+        try:
+            super().standby(seconds)
+        finally:
+            self.in_standby = False
+
+    def _wait_for_wake(self, seconds: float | None) -> str:
+        """As the emulator's, plus the activity detector and a phone connecting."""
+        deadline = None if seconds is None else time.monotonic() + seconds
+        held = []
+        try:
+            while deadline is None or time.monotonic() < deadline:
+                if self._stop_event.is_set():
+                    raise EmulatorStopException("Emulator stopped")
+                for event in self._event_queue.drain():
+                    if event.type == "stop":
+                        raise EmulatorStopException("Emulator stopped")
+                    if event.type == "connect":
+                        return "ble"
+                    if event.type == "aad":
+                        mic = self._microphone
+                        if mic is not None and mic._aad_cb is not None and event.data >= mic.aad_threshold:
+                            return "microphone"
+                        continue  # too quiet, or nothing listening: dropped
+                    source = system_stubs._WAKE_SOURCES.get(event.type)
+                    if source is not None:
+                        return source
+                    if event.type == "ancs":
+                        held.append(event)
+                time.sleep(0.001)
+            return "timeout"
+        finally:
+            for event in held[:1]:
+                self._event_queue.put(event)
 
 
 class ExtSoundStub(SoundStub):
@@ -181,6 +244,29 @@ class ExtHaloEmulator(HaloEmulator):
         self._sound = ExtSoundStub(self._stop_event)
         self._display = ExtDisplayBuffer()
         self._speaker = ExtSpeakerStub(self.events)
+        self._system = ExtSystemStub(
+            event_queue=self._event_queue, dispatch_fn=self._dispatch_event, stop_event=self._stop_event,
+        )
+
+    @property
+    def in_standby(self) -> bool:
+        return self._system.in_standby
+
+    @property
+    def standby_entries(self) -> int:
+        return self._system.standby_entries
+
+    def inject_aad(self, level_db: int = 100) -> None:
+        """A sound of `level_db` reaches the microphone's activity detector."""
+        self._event_queue.put(Event(type="aad", data=int(level_db)))
+
+    def _dispatch_event(self, event: Event) -> None:
+        if event.type == "aad":
+            callback = self._microphone._aad_cb
+            if callback is not None and event.data >= self._microphone.aad_threshold:
+                call_protected("AAD", callback)
+        elif event.type != "connect":
+            super()._dispatch_event(event)
 
     def speaker_ble(self, data: bytes) -> None:
         """A write to the audio characteristic (7a230005)."""
@@ -189,6 +275,8 @@ class ExtHaloEmulator(HaloEmulator):
     def set_bluetooth_connected(self, connected: bool = True) -> None:
         if not connected:
             self._speaker.drop_link()
+        elif not self._bluetooth._connected:
+            self._event_queue.put(Event(type="connect"))  # a new connection wakes standby
         super().set_bluetooth_connected(connected)
 
     def fail_display_wake(self, count: int) -> None:
