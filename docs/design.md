@@ -29,6 +29,13 @@ Measured against the real service on 2026-12-04, with a picture of a sign whose 
 - `gemini-2.5-flash-native-audio-preview-12-2025` gave much the same made-up answer whatever the photo showed, in all five arrangements tried.
 - When the user takes the photo, it has to be in the same turn as the question. A photo in the live stream with a question straight after got no answer from either model.
 
+## Google Search and Gemini
+
+Measured against the real service on 2026-12-04, with `gemini-4-live`:
+
+- `googleSearch` works in the same setup as function declarations, and one question can use both: it asked the app where the user was, then searched there.
+- The search suggestions (`groundingMetadata`) arrive about when the answer finishes playing, just before `turnComplete`. An answer that is interrupted gets none.
+
 ## Sound
 
 `haloMicrophoneRate` defaults to 8000 for apps that convert the sound themselves. `VoiceSession` asks for 16000, which is what Gemini takes.

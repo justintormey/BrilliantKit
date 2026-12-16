@@ -56,6 +56,12 @@ public final class GeminiRealtimeClient {
     /// to call a function from natural speech — there are no trigger words.
     public var functionDeclarations: [[String: Any]] = []
 
+    /// Lets Gemini use Google Search when it decides an answer needs it. Set before `connect`.
+    public var searchesWeb = false
+    /// Google's search suggestions for an answer that used search, as HTML. They arrive as the
+    /// answer ends. Google's terms require showing them unchanged with the answer.
+    public var onSearchSuggestions: ((String) -> Void)?
+
     /// Fired (on the main actor) when Gemini requests one or more tool calls.
     /// The handler should perform the side effect and reply via `sendToolResponse`.
     public var onToolCall: (([GeminiToolCall]) -> Void)?
@@ -299,9 +305,10 @@ public final class GeminiRealtimeClient {
 
         // Advertise tools if any were declared. Gemini will emit `toolCall`
         // events when the conversation warrants a function call.
-        if !functionDeclarations.isEmpty {
-            setup["tools"] = [["functionDeclarations": functionDeclarations]]
-        }
+        var tools: [[String: Any]] = []
+        if searchesWeb { tools.append(["googleSearch": [String: String]()]) }
+        if !functionDeclarations.isEmpty { tools.append(["functionDeclarations": functionDeclarations]) }
+        if !tools.isEmpty { setup["tools"] = tools }
 
         // Enable real transcripts of BOTH sides so the app can show the actual
         // dialogue (user speech + Gemini speech), not model text snippets.
@@ -415,6 +422,11 @@ public final class GeminiRealtimeClient {
             if let ot = serverContent["outputTranscription"] as? [String: Any],
                let t = ot["text"] as? String, !t.isEmpty {
                 onOutputTranscript?(t)
+            }
+            if let grounding = serverContent["groundingMetadata"] as? [String: Any],
+               let entry = grounding["searchEntryPoint"] as? [String: Any],
+               let html = entry["renderedContent"] as? String, !html.isEmpty {
+                onSearchSuggestions?(html)
             }
 
             if serverContent["interrupted"] != nil {

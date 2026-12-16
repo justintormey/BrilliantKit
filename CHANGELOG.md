@@ -2,6 +2,11 @@
 
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [0.7.5] - 2026-12-04
+
+- New: `VoiceSessionConfig.searchesWeb` lets Gemini use Google Search when an answer needs current facts. Off unless the app asks.
+- New: `onSearchSuggestions` gives the app the HTML that Google's terms require showing with those answers.
+
 ## [0.7.4] - 2026-12-04
 
 - Fix: talking over a reply on the iPhone alone did nothing, because the microphone was ignored while the speaker played. The iPhone's echo cancelling now lets it listen while it speaks.

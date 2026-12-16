@@ -15,6 +15,9 @@ public struct VoiceSessionConfig {
     public var glasses: BrilliantManager?
     /// The app's own tools, on top of the built-in ones.
     public var functionDeclarations: [[String: Any]]
+    /// Lets Gemini use Google Search. Google charges for it past a free allowance, and
+    /// requires the app to show what `VoiceSession.onSearchSuggestions` gives it.
+    public var searchesWeb: Bool
     /// When false, replies are text only.
     public var speaksReplies: Bool
     /// The conversation ends by itself after this much quiet.
@@ -27,6 +30,7 @@ public struct VoiceSessionConfig {
         model: String? = nil,
         glasses: BrilliantManager? = nil,
         functionDeclarations: [[String: Any]] = [],
+        searchesWeb: Bool = false,
         speaksReplies: Bool = true,
         silenceLimit: TimeInterval = 60
     ) {
@@ -36,6 +40,7 @@ public struct VoiceSessionConfig {
         self.model = model
         self.glasses = glasses
         self.functionDeclarations = functionDeclarations
+        self.searchesWeb = searchesWeb
         self.speaksReplies = speaksReplies
         self.silenceLimit = silenceLimit
     }
@@ -72,6 +77,8 @@ public final class VoiceSession {
     public var onEvent: ((String) -> Void)?
     public var onInputTranscript: ((String) -> Void)?
     public var onOutputTranscript: ((String) -> Void)?
+    /// HTML from Google to show, unchanged, with an answer that used search.
+    public var onSearchSuggestions: ((String) -> Void)?
     /// Calls to the app's own tools. Reply with `gemini.sendToolResponse`.
     public var onToolCall: (([GeminiToolCall]) -> Void)?
     public var onPhoto: ((Data) -> Void)?
@@ -117,6 +124,10 @@ public final class VoiceSession {
         gemini.onAudioReady = { [weak self] in self?.playReply() }
         gemini.onInputTranscript = { [weak self] in self?.heardUser($0) }
         gemini.onOutputTranscript = { [weak self] in self?.gotReply($0) }
+        gemini.onSearchSuggestions = { [weak self] in
+            guard let self, self.isActive else { return }
+            self.onSearchSuggestions?($0)
+        }
         gemini.onTurnComplete = { [weak self] in
             self?.replyIsArriving = false
             self?.isHushed = false
@@ -193,6 +204,7 @@ public final class VoiceSession {
 
             gemini.model = config.model ?? GeminiRealtimeClient.defaultModel
             gemini.functionDeclarations = tools(for: config)
+            gemini.searchesWeb = config.searchesWeb
             try await gemini.connect(
                 apiKey: config.apiKey, voice: config.voice, systemInstruction: config.systemInstruction
             )

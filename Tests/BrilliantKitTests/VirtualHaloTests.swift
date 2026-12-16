@@ -204,6 +204,31 @@ final class VirtualHaloTests: XCTestCase {
         try await until("the next reply is heard") { self.session.isSpeaking && text.hasSuffix("Paris.") }
     }
 
+    func testSearchIsOffUnlessAskedForAndSuggestionsReachTheApp() async throws {
+        func offered() async throws -> [String] {
+            let setups = try await gemini(["log": true])["setups"] as? [[String: Any]]
+            return (setups?.last?["tools"] as? [[String: Any]] ?? []).flatMap(\.keys)
+        }
+        await connect()
+        try await startTalking()
+        let before = try await offered()
+        XCTAssertEqual(before, ["functionDeclarations"])
+        await session.end()
+
+        var shown: [String] = []
+        session.onSearchSuggestions = { shown.append($0) }
+        try await session.start(config: VoiceSessionConfig(
+            apiKey: "test", systemInstruction: "test", glasses: manager, searchesWeb: true
+        ))
+        let after = try await offered()
+        XCTAssertEqual(after, ["googleSearch", "functionDeclarations"])
+        // Google may put them in the message that ends the answer.
+        _ = try await gemini(["send": ["serverContent": [
+            "groundingMetadata": ["searchEntryPoint": ["renderedContent": "<a>weather</a>"]], "turnComplete": true
+        ]]])
+        try await until("the suggestions") { shown == ["<a>weather</a>"] }
+    }
+
     func testOneGoodbyeIsEnough() async throws {
         await connect()
         try await startTalking(voice: false)
