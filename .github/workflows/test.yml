@@ -20,10 +20,14 @@ jobs:
 
   swift:
     name: Swift build and unit tests
-    runs-on: macos-26
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
-      - run: xcodebuild -version
+      - name: Use Xcode 26 or newer (the package needs Swift 6.2)
+        run: |
+          XCODE=$(ls -d /Applications/Xcode_2[6-9]*.app | sort -V | tail -1)
+          sudo xcode-select -s "$XCODE"
+          xcodebuild -version
       - name: Build
         run: xcodebuild build -scheme BrilliantKit -destination 'generic/platform=iOS Simulator' -quiet
       - name: Unit tests (the virtual-Halo tests run locally with Tools/halo-emulator/run.sh)
