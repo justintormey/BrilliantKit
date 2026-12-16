@@ -53,6 +53,9 @@ public enum BrilliantMessageType: UInt8, Sendable {
     case lensRows = 0x21          // Halo only: a whole screen of text
     case buttonSeen = 0x22        // Halo only: the phone is handling the press
     case microphoneControl = 0x30
+    case resetPartial = 0x7e      // Halo only: [type], drop a half-built message of that type
+    /// Not a message: Halo continuation packets are `[0x01][0x7F][type][more payload]`.
+    case continuation = 0x7f
 }
 
 /// What the firmware on a Halo can do, from the glasses program's READY message.
@@ -112,6 +115,16 @@ public final class BrilliantManager {
     public private(set) var firmwareVersion: String?
     /// What the glasses' firmware can do. Empty until the Halo program is running.
     public private(set) var capabilities: HaloCapabilities = []
+    /// The glasses ran an older program than this kit's (READY with protocol 1).
+    /// It is uploaded again once per launch.
+    public private(set) var programIsStale = false
+    /// The firmware is older than `HaloFirmware.recommended`.
+    public var firmwareNeedsUpdate: Bool { isHalo && HaloFirmware.needsUpdate(firmwareVersion) }
+    /// What to tell the user when `firmwareNeedsUpdate`; nil otherwise.
+    public var firmwareAdvice: String? {
+        guard firmwareNeedsUpdate, let firmwareVersion else { return nil }
+        return HaloFirmware.advice(for: firmwareVersion)
+    }
     /// What went wrong last, in words for the user. Nil when all is well.
     public private(set) var problem: String?
     /// The glasses did not answer, probably because another app's startup
@@ -181,6 +194,14 @@ public final class BrilliantManager {
     /// The last microphone message asked for "on" and the glasses' stream is still running.
     private var microphoneAsked = false
     private var lastLuaText: String?
+    /// The last lens screen asked for, re-sent when the lens did not wake (NOTICE 5).
+    private var lastRows: Data?
+    private var lensRetries = 0
+    private var lensRetryTask: Task<Void, Never>?
+    /// Pauses before each retry of a write the glasses refused. Tests shorten them.
+    var queueFullRetryDelays: [Duration] = [.milliseconds(150), .milliseconds(300), .milliseconds(450)]
+    var busyRetryDelays: [Duration] = [.milliseconds(40), .milliseconds(80), .milliseconds(120)]
+    var lensRetryDelay: Duration = .milliseconds(200)
 
     /// - Parameter restoreIdentifier: pass one only if the app has the
     ///   bluetooth-central background mode. iOS then relaunches the app for the glasses.
@@ -299,6 +320,9 @@ public final class BrilliantManager {
         batteryLevel = nil
         capabilities = []
         forgetMicrophoneStream()
+        lastRows = nil
+        lensRetryTask?.cancel()
+        lensRetryTask = nil
         lastWrite = nil
         replies = []
         finishReply(.failure(BrilliantError.notConnected))
@@ -415,16 +439,26 @@ public final class BrilliantManager {
         }
         let program = HaloProgram(source: source)
 
-        try await takeCommandLine()
-        // Skips the upload when the glasses already hold exactly this program.
-        if try await !ask(program.checkCommand) {
-            _ = try await ask("pcall(frame.file.remove, \"\(HaloProgram.stampFilename)\");print(0)")
-            try await upload(filename: HaloProgram.filename, content: program.code)
-            try await upload(filename: HaloProgram.stampFilename, content: program.stamp)
-            logEvent("Uploaded the Halo program")
-        }
-        try await waitForReady {
-            try await self.write(Data("require('\(HaloProgram.module)')".utf8), acknowledged: true)
+        var forceUpload = false
+        for attempt in 1...2 {
+            try await takeCommandLine()
+            // Skips the upload when the glasses already hold exactly this program.
+            var upToDate = false
+            if !forceUpload { upToDate = try await ask(program.checkCommand) }
+            if !upToDate {
+                _ = try await ask("pcall(frame.file.remove, \"\(HaloProgram.stampFilename)\");print(0)")
+                try await upload(filename: HaloProgram.filename, content: program.code)
+                try await upload(filename: HaloProgram.stampFilename, content: program.stamp)
+                logEvent("Uploaded the Halo program")
+            }
+            programIsStale = false
+            try await waitForReady {
+                try await self.write(Data("require('\(HaloProgram.module)')".utf8), acknowledged: true)
+            }
+            // An older program answered although the stamp matched: upload it again, once.
+            guard programIsStale, attempt == 1 else { return }
+            logEvent("The glasses ran an older program; uploading it again")
+            forceUpload = true
         }
     }
 
@@ -632,7 +666,26 @@ public final class BrilliantManager {
     public func show(_ rows: [LensRow]) async throws {
         guard connectionState == .ready else { throw BrilliantError.notReady }
         guard isHalo else { throw BrilliantError.notSupported }
-        try await send(.lensRows, LensLayout.payload(rows))
+        let payload = LensLayout.payload(rows)
+        lastRows = rows.isEmpty ? nil : payload
+        lensRetries = 0
+        lensRetryTask?.cancel()
+        lensRetryTask = nil
+        try await send(.lensRows, payload)
+    }
+
+    /// The lens did not wake for the last screen: send it again, up to 3 times.
+    private func retryLens() {
+        guard let rows = lastRows, lensRetries < 3, lensRetryTask == nil else { return }
+        lensRetries += 1
+        logEvent("The lens did not wake; showing the screen again (\(lensRetries))")
+        lensRetryTask = Task {
+            try? await Task.sleep(for: lensRetryDelay)
+            guard !Task.isCancelled else { return }
+            lensRetryTask = nil
+            guard connectionState == .ready, lastRows == rows else { return }
+            try? await send(.lensRows, rows)
+        }
     }
 
     public func clearDisplay() async throws {
@@ -660,41 +713,99 @@ public final class BrilliantManager {
     // MARK: - Messages
 
     private func send(_ type: BrilliantMessageType, _ payload: Data) async throws {
-        let packets = try Self.packets(type, payload, maxWrite: transport.maxWriteLength)
-        // Halo's program takes one write per message, so a lost one never jams the next.
-        guard !isHalo || packets.count == 1 else { throw BrilliantError.payloadTooLarge }
-        for (index, packet) in packets.enumerated() {
-            if index > 0 { try await Task.sleep(for: .milliseconds(5)) }
-            // Halo silently drops an unacknowledged write when it is busy.
-            try await write(packet, acknowledged: isHalo)
-        }
+        let packets = try Self.packets(type, payload, maxWrite: transport.maxWriteLength, halo: isHalo)
+        // Halo silently drops an unacknowledged write when it is busy.
+        try await write(packets, acknowledged: isHalo, resetType: isHalo && packets.count > 1 ? type : nil)
     }
 
-    /// `[0x01][type][size hi][size lo][payload]`, then `[0x01][type][payload]`.
-    nonisolated static func packets(_ type: BrilliantMessageType, _ payload: Data, maxWrite: Int) throws -> [Data] {
+    /// `[0x01][type][size hi][size lo][payload]`, then continuations: Frame's are
+    /// `[0x01][type][payload]`, Halo's `[0x01][0x7F][type][payload]`, so a
+    /// continuation can never be mistaken for the first packet of a message.
+    nonisolated static func packets(
+        _ type: BrilliantMessageType, _ payload: Data, maxWrite: Int, halo: Bool = false
+    ) throws -> [Data] {
         guard maxWrite > 4 else { throw BrilliantError.notConnected }
         guard payload.count <= 0xFFFF else { throw BrilliantError.payloadTooLarge }
         let prefix = Data([BrilliantMessageType.rawDataPrefix.rawValue, type.rawValue])
+        let continuation = halo
+            ? Data([BrilliantMessageType.rawDataPrefix.rawValue, BrilliantMessageType.continuation.rawValue, type.rawValue])
+            : prefix
         var rest = payload[...]
         var packets = [prefix + Data([UInt8(payload.count >> 8), UInt8(payload.count & 0xFF)]) + rest.prefix(maxWrite - 4)]
         rest = rest.dropFirst(maxWrite - 4)
         while !rest.isEmpty {
-            packets.append(prefix + rest.prefix(maxWrite - 2))
-            rest = rest.dropFirst(maxWrite - 2)
+            let room = maxWrite - continuation.count
+            packets.append(continuation + rest.prefix(room))
+            rest = rest.dropFirst(room)
         }
         return packets
     }
 
     /// One write at a time, in the order asked for.
     private func write(_ data: Data, acknowledged: Bool) async throws {
+        try await write([data], acknowledged: acknowledged, resetType: nil)
+    }
+
+    /// Writes the packets of one message in turn, 5 ms apart, as one unit of the
+    /// serial write chain, so no other message's packet lands between them. When
+    /// `resetType` is set and a packet fails, the glasses are told to drop the
+    /// half message (0x7E) and the whole message is sent once more.
+    private func write(_ packets: [Data], acknowledged: Bool, resetType: BrilliantMessageType?) async throws {
         let previous = lastWrite
         let transport = self.transport
+        let queueFull = queueFullRetryDelays, busy = busyRetryDelays
         let task = Task {
             _ = await previous?.result
-            try await transport.write(data, acknowledged: acknowledged)
+            do {
+                try await Self.writeAll(packets, to: transport, acknowledged: acknowledged, queueFull: queueFull, busy: busy)
+            } catch {
+                guard let resetType, !Self.isLinkGone(error) else { throw error }
+                let reset = Data([
+                    BrilliantMessageType.rawDataPrefix.rawValue, BrilliantMessageType.resetPartial.rawValue,
+                    0, 1, resetType.rawValue
+                ])
+                try await Self.writeAll([reset], to: transport, acknowledged: acknowledged, queueFull: queueFull, busy: busy)
+                try await Self.writeAll(packets, to: transport, acknowledged: acknowledged, queueFull: queueFull, busy: busy)
+            }
         }
         lastWrite = task
         try await task.value
+    }
+
+    private static func writeAll(
+        _ packets: [Data], to transport: GlassesTransport, acknowledged: Bool, queueFull: [Duration], busy: [Duration]
+    ) async throws {
+        for (index, packet) in packets.enumerated() {
+            if index > 0 { try await Task.sleep(for: .milliseconds(5)) }
+            try await retrying(queueFull: queueFull, busy: busy) {
+                try await transport.write(packet, acknowledged: acknowledged)
+            }
+        }
+    }
+
+    nonisolated private static func isLinkGone(_ error: Error) -> Bool {
+        if case BrilliantError.notConnected = error { return true }
+        return error is CancellationError
+    }
+
+    /// Runs `body`, trying again after each pause when the glasses say their
+    /// queue is full or they are busy. Any other error, or the last failure, is thrown.
+    private static func retrying(
+        queueFull: [Duration], busy: [Duration], _ body: @MainActor () async throws -> Void
+    ) async throws {
+        var queueFullTries = 0, busyTries = 0
+        while true {
+            do {
+                try await body()
+                return
+            } catch BrilliantError.glassesQueueFull where queueFullTries < queueFull.count {
+                try await Task.sleep(for: queueFull[queueFullTries])
+                queueFullTries += 1
+            } catch BrilliantError.busy where busyTries < busy.count {
+                try await Task.sleep(for: busy[busyTries])
+                busyTries += 1
+            }
+        }
     }
 
     private func received(_ data: Data) {
@@ -722,12 +833,15 @@ public final class BrilliantManager {
             if let version = payload.first, version >= 2, payload.count >= 2 {
                 capabilities = HaloCapabilities(rawValue: payload[payload.startIndex + 1])
                 firmwareVersion = String(data: payload.dropFirst(2), encoding: .utf8)
+                programIsStale = false
             } else {
                 capabilities = []
                 firmwareVersion = String(data: payload.dropFirst(), encoding: .utf8)
+                programIsStale = true
             }
             forgetMicrophoneStream()   // a program that just started has its microphone off
             logEvent("Halo firmware \(firmwareVersion ?? "unknown")")
+            if let firmwareAdvice { logEvent(firmwareAdvice) }
             finishReady(.success(()))
 
         case .batteryStatus:
@@ -804,6 +918,8 @@ public final class BrilliantManager {
             problem = "The program on the glasses stopped."
             restarts += 1
             if restarts <= 3 { launch() }
+        case 5:
+            retryLens()
         default: break
         }
     }
@@ -830,6 +946,8 @@ public enum BrilliantError: Error, LocalizedError {
     case commandLineBusy
     case programDidNotStart(String?)
     case photoFailed(String)
+    /// The glasses' Bluetooth queue was full (ATT error 0x11) and stayed full.
+    case glassesQueueFull
 
     public var errorDescription: String? {
         switch self {
@@ -845,6 +963,7 @@ public enum BrilliantError: Error, LocalizedError {
         case .programDidNotStart(let reason):
             return "The glasses program did not start." + (reason.map { " (\($0))" } ?? "")
         case .photoFailed(let reason): return "The photo failed: \(reason)."
+        case .glassesQueueFull: return "The glasses are catching up."
         }
     }
 }

@@ -2,7 +2,8 @@
 -- draws rows, streams the microphone, takes one photo when asked and reports
 -- the button. Written against halo-firmware 0.8.33. Frame uses its own program.
 --
--- Phone to glasses: one Bluetooth write per message, [type][size hi][size lo][payload].
+-- Phone to glasses: [type][size hi][size lo][payload], usually in one Bluetooth
+-- write. A longer message goes on in [0x7F][type][more payload] writes.
 -- Glasses to phone: [type][payload]. Types match BrilliantMessageType in Swift.
 -- READY is [protocol][capabilities][firmware version].
 
@@ -12,14 +13,16 @@ local MIC_DATA, MIC_END, MIC_LC3 = 0x05, 0x06, 0x11
 local PHOTO_DATA, PHOTO_END = 0x07, 0x08
 local BUTTON, READY, BATTERY, NOTICE = 0x09, 0x0a, 0x0c, 0x0e
 local TAKE_PHOTO, SCREEN, BUTTON_SEEN, MIC = 0x0d, 0x21, 0x22, 0x30
+local RESET_PARTIAL, CONT = 0x7e, 0x7f
 
-local NOTICE_PHOTO_FAILED, NOTICE_MIC_LOST, NOTICE_STOPPED = 1, 2, 3
+local NOTICE_PHOTO_FAILED, NOTICE_MIC_LOST, NOTICE_STOPPED, NOTICE_LENS = 1, 2, 3, 5
 local QUALITY = { [0] = 'VERY_LOW', 'LOW', 'MEDIUM', 'HIGH', 'VERY_HIGH' }
 local COLORS = { [0] = 0xFFFFFF, 0x4DD2FF, 0xFFB000, 0xFF5050, 0x9A9A9A }
 local ROW_HEIGHT = 20
 local LC3_FRAME = 40 -- bytes in one 10 ms LC3 frame at 16 kHz and 32 kbps
 
 local inbox, outbox = {}, {}
+local partials = {} -- [type] = { size, data, give_up }: half a message, one per type
 local rows = {}
 local lens_on = false
 local mic_on = false
@@ -64,11 +67,18 @@ end
 
 -- Lens ------------------------------------------------------------------
 
+-- After standby the panel can take a moment to come back, so try for 0.24 s.
 local function wake_lens()
-    if not lens_on then
-        frame.display.power_save(false)
-        lens_on = true
+    if lens_on then return true end
+    for _ = 1, 8 do
+        if try(frame.display.power_save, false) then
+            lens_on = true
+            return true
+        end
+        frame.sleep(0.03)
     end
+    notice(NOTICE_LENS, 'lens did not wake')
+    return false
 end
 
 local function blank_lens()
@@ -87,7 +97,10 @@ local function draw(new_rows)
         blank_lens()
         return
     end
-    wake_lens()
+    if not wake_lens() then
+        rows = {} -- nothing is known to be on the lens: the next screen draws every row
+        return
+    end
     frame.display.set_font(1, 16, 1)
     for y in pairs(rows) do
         if not new_rows[y] then
@@ -291,12 +304,7 @@ local function queue_button(code)
     return function() outbox[#outbox + 1] = code end
 end
 
-local function handle(message)
-    local kind = message:byte(1)
-    if #message < 3 then return end
-    local payload = message:sub(4)
-    if #payload ~= (message:byte(2) << 8 | message:byte(3)) then return end
-
+local function handle(kind, payload)
     if kind == SCREEN then
         message_until = nil
         draw(parse_rows(payload))
@@ -314,6 +322,46 @@ local function handle(message)
     end
 end
 
+-- One Bluetooth write. A first packet is [type][size hi][size lo][payload];
+-- a continuation is [CONT][type][more payload], so it can never pass for a
+-- first packet. Half messages are kept per type, so a message of another type
+-- between two packets disturbs nothing.
+local function receive(message)
+    local kind = message:byte(1)
+    if not kind then return end
+    if kind == RESET_PARTIAL then -- [0x7E][0][1][type]
+        local target = message:byte(4)
+        if target then partials[target] = nil end
+        return
+    end
+    if kind == CONT then
+        local target = message:byte(2)
+        local partial = target and partials[target]
+        if not partial or now() > partial.give_up then
+            if target then partials[target] = nil end
+            return
+        end
+        partial.data = partial.data .. message:sub(3)
+        if #partial.data == partial.size then
+            partials[target] = nil
+            handle(target, partial.data)
+        elseif #partial.data > partial.size then
+            partials[target] = nil -- longer than it said: dropped
+        end
+        return
+    end
+    if #message < 3 then return end
+    local size = message:byte(2) << 8 | message:byte(3)
+    local payload = message:sub(4)
+    partials[kind] = nil -- a new first packet replaces a half message
+    if #payload == size then
+        handle(kind, payload)
+    elseif #payload < size then
+        partials[kind] = { size = size, data = payload, give_up = now() + 2 }
+    end
+    -- longer than its size: damaged, ignored
+end
+
 local function phone_gone()
     local was_busy = mic_on or photo ~= nil
     if mic_on then
@@ -322,7 +370,7 @@ local function phone_gone()
         try(frame.microphone.stop)
     end
     if photo then end_photo() end
-    inbox, outbox, press_deadline = {}, {}, nil
+    inbox, outbox, partials, press_deadline = {}, {}, {}, nil
     if was_busy or next(rows) then local_message('PHONE LOST', 'WAITING') end
 end
 
@@ -332,7 +380,7 @@ local function step()
     connected = linked
 
     while #inbox > 0 do
-        handle(table.remove(inbox, 1))
+        receive(table.remove(inbox, 1))
     end
 
     while #outbox > 0 do
@@ -396,6 +444,9 @@ local function run()
     try(frame.camera.power_save, true)
     -- The echo canceller's tuning is shared by every program; start from the defaults.
     if frame.microphone.aec_tune then try(frame.microphone.aec_tune, 'defaults') end
+    -- The panel keeps its state across a program restart, so it may still be lit.
+    try(frame.display.power_save, true)
+    lens_on = false
     blank_lens()
     send(string.char(READY, PROTOCOL, capabilities()) .. tostring(frame.FIRMWARE_VERSION), 2)
 

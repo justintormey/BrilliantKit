@@ -17,6 +17,7 @@ MIC_DATA, MIC_END, PHOTO_DATA, PHOTO_END = 5, 6, 7, 8
 MIC_LC3 = 0x11
 BUTTON, READY, BATTERY, NOTICE = 9, 0x0A, 0x0C, 0x0E
 TAKE_PHOTO, SCREEN, BUTTON_SEEN, MIC = 0x0D, 0x21, 0x22, 0x30
+RESET_PARTIAL, CONT = 0x7E, 0x7F
 
 
 def message(kind, payload=b""):
@@ -37,12 +38,31 @@ def until(check, seconds=3.0):
     return False
 
 
+# Every test runs the program under a strict _G: reading or creating a global
+# that does not exist is an error. A local used above its declaration compiles
+# to a global read, which on the glasses fails silently inside try().
+STRICT_GLOBALS = """
+setmetatable(_G, {
+    __index = function(_, k) error('undefined global ' .. tostring(k), 2) end,
+    __newindex = function(_, k) error('new global ' .. tostring(k), 2) end,
+})
+"""
+
+
+def boot(sandbox, body, globals_lua=""):
+    """Writes boot.lua: test overrides, then the strict _G, then `body`."""
+    (Path(sandbox) / "boot.lua").write_text(globals_lua + "\n" + STRICT_GLOBALS + body)
+    return "boot.lua"
+
+
 class Halo:
-    def __init__(self, sandbox):
+    def __init__(self, sandbox, globals_lua="", before_start=None):
         self.printed = []
         self.emu = HaloEmulator(sandbox, print_handler=self.printed.append)
         self.emu.load_file(APP)
-        self.emu.start(APP.name)
+        if before_start:
+            before_start(self.emu)
+        self.emu.start(boot(sandbox, "require('halo_app')\n", globals_lua))
         assert until(lambda: self.sent(READY)), (self.printed, self.emu.get_error())
 
     def sent(self, kind):
@@ -61,8 +81,11 @@ def halo(tmp_path):
     h = Halo(tmp_path)
     yield h
     error = h.emu.get_error()
+    stopped = [n for n in h.sent(NOTICE) if n[1] == 3]
     h.emu.stop()
     assert error is None
+    assert not stopped, stopped  # the program never ended by itself
+    assert not [p for p in h.printed if "global" in p], h.printed
 
 
 def test_ready_message_and_battery(halo):
@@ -185,9 +208,8 @@ def test_a_break_or_crash_leaves_nothing_on(tmp_path, error, crashed, calls_befo
     printed = []
     emu = HaloEmulator(tmp_path, print_handler=printed.append)
     emu.load_file(APP)
-    (tmp_path / "boot.lua").write_text(f"""
-        local sleep, left = frame.sleep, nil
-        BREAK_SOON = function() left = {calls_before} end
+    emu.start(boot(tmp_path, f"""
+        local sleep, left, started = frame.sleep, nil, false
         local send = frame.bluetooth.send
         frame.bluetooth.send = function(data)
             if left then left = left - 1 end
@@ -195,15 +217,14 @@ def test_a_break_or_crash_leaves_nothing_on(tmp_path, error, crashed, calls_befo
             return send(data)
         end
         frame.sleep = function(t)
-            if frame.camera.is_awake() and not STARTED then STARTED = true BREAK_SOON() end
+            if frame.camera.is_awake() and not started then started = true left = {calls_before} end
             if left then left = left - 1 end
             if left == 0 then left = nil error('{error}', 0) end
             return sleep(t)
         end
         require('halo_app')
         print('command line')
-    """)
-    emu.start("boot.lua")
+    """))
     sent = lambda kind: [p for p in emu.get_bluetooth_sent() if p and p[0] == kind]
     assert until(lambda: sent(READY)), printed
     emu.inject_bluetooth_data(message(MIC, b"\x01\x10"))
@@ -326,3 +347,157 @@ def test_lc3_mic_restarts_only_for_a_new_config(halo):
     assert until(lambda: len(halo.sent(MIC_LC3)) == 2)
     assert halo.sent(MIC_LC3)[1] == bytes([MIC_LC3, 0]) + b"\x0a" * 40
     assert mic._aec and not mic._voice
+
+
+def test_no_stray_globals(tmp_path):
+    """The strict _G every test boots with really catches a local used above its declaration."""
+    printed = []
+    emu = HaloEmulator(tmp_path, print_handler=printed.append)
+    emu.start(boot(tmp_path, """
+        local function early() return later end   -- compiles to a global read
+        local later = 1
+        print(select(2, pcall(early)))
+        print(select(2, pcall(function() made_up = true end)))
+        print(later)
+    """))
+    assert until(lambda: len(printed) == 3), (printed, emu.get_error())
+    emu.stop()
+    assert "undefined global later" in printed[0]
+    assert "new global made_up" in printed[1]
+
+
+# Messages in more than one write -----------------------------------------
+
+
+def split(whole, at):
+    """A first packet of `at` bytes and the continuation with the rest."""
+    return whole[:at], bytes([CONT, whole[0]]) + whole[at:]
+
+
+def long_screen():
+    return screen(*[(20, y, 0, f"ROW AT {y} " + "x" * 30) for y in (32, 60, 84, 108, 132)])
+
+
+def drawn_alone(halo, data):
+    """What `data`, sent as one write onto a blank lens, lights."""
+    halo.send(screen())
+    assert until(lambda: not halo.lit())
+    halo.send(data)
+    assert until(halo.lit)
+    time.sleep(0.2)
+    return halo.lit()
+
+
+def test_message_in_two_writes(halo):
+    whole = long_screen()
+    assert len(whole) > 200
+    first, rest = split(whole, 150)
+    halo.send(first)
+    time.sleep(0.2)
+    assert not halo.lit()  # half a screen is not drawn
+    halo.send(rest)
+    assert until(halo.lit)
+    time.sleep(0.2)
+    lit = halo.lit()
+    assert lit == drawn_alone(halo, whole)
+
+
+def test_continuation_that_looks_like_a_header(halo):
+    # The continuation's first two bytes, 00 and 26, are exactly the number of
+    # bytes after them: read as a first packet it would be a whole message.
+    rows = [(4, 60, 0, "HELLO WORLD"), (0, 26, 0, "ABCDEFGHIJ"), (0, 84, 0, "KLMNOPQRST")]
+    whole = screen(*rows)
+    at = 3 + 4 + len(rows[0][3])
+    first, rest = split(whole, at)
+    assert rest[2] == 0 and rest[3] == len(rest) - 4
+    halo.send(first)
+    halo.send(rest)
+    assert until(halo.lit)
+    time.sleep(0.2)
+    lit = halo.lit()
+    assert lit == drawn_alone(halo, whole)
+    # Sent on its own, a continuation is never drawn.
+    halo.send(screen())
+    assert until(lambda: not halo.lit())
+    halo.send(rest)
+    time.sleep(0.3)
+    assert not halo.lit()
+
+
+def test_other_types_between_packets(halo):
+    first, rest = split(long_screen(), 120)
+    halo.send(first)
+    halo.send(message(MIC, b"\x01\x10"))
+    halo.send(rest)
+    assert until(halo.lit)
+    assert until(lambda: halo.emu._microphone._streaming)
+
+
+def test_reset_drops_half_message(halo):
+    first, rest = split(long_screen(), 150)
+    halo.send(first)
+    halo.send(message(RESET_PARTIAL, bytes([SCREEN])))
+    halo.send(rest)  # nothing to continue any more
+    time.sleep(0.3)
+    assert not halo.lit()
+    small = screen((100, 60, 0, "HI"))
+    halo.send(small)
+    assert until(halo.lit)
+    time.sleep(0.2)
+    lit = halo.lit()
+    assert lit and all(60 <= y < 80 and x >= 100 for x, y in lit)
+
+
+def test_half_message_does_not_swallow_the_next_whole_one(halo):
+    first, rest = split(long_screen(), 150)
+    halo.send(first)
+    small = screen((100, 60, 0, "HI"))
+    halo.send(small)
+    assert until(halo.lit)
+    halo.send(rest)  # its first half was replaced, so this is dropped
+    time.sleep(0.3)
+    lit = halo.lit()
+    assert lit and all(60 <= y < 80 and x >= 100 for x, y in lit)
+
+
+def test_partial_expires_after_2s(halo):
+    first, rest = split(long_screen(), 150)
+    halo.send(first)
+    time.sleep(2.3)
+    halo.send(rest)
+    time.sleep(0.3)
+    assert not halo.lit()
+    halo.emu.inject_button_single()
+    assert until(lambda: halo.sent(BUTTON))  # still answering
+
+
+# Lens -------------------------------------------------------------------
+
+
+def test_lens_wake_retries(halo):
+    halo.emu.fail_display_wake(3)
+    halo.send(screen((60, 60, 0, "THREE TRIES")))
+    assert until(halo.lit)
+    assert halo.emu._display._suspended is False
+    time.sleep(0.2)
+    assert not halo.sent(NOTICE)
+
+    halo.send(screen())
+    assert until(lambda: halo.emu._display._suspended is True)
+    halo.emu.fail_display_wake(9)  # more than the 8 tries one screen gets
+    halo.send(screen((60, 60, 0, "NOT YET")))
+    assert until(lambda: [n for n in halo.sent(NOTICE) if n[1] == 5])
+    assert not halo.lit()
+    halo.send(screen((60, 60, 0, "NOW")))  # one failure left, then it wakes
+    assert until(halo.lit)
+    assert halo.emu._display._suspended is False
+    assert len([n for n in halo.sent(NOTICE) if n[1] == 5]) == 1
+
+
+def test_lens_power_save_at_boot(tmp_path):
+    def lit_by_the_last_program(emu):
+        emu._display._suspended = False
+
+    h = Halo(tmp_path, before_start=lit_by_the_last_program)
+    assert h.emu._display._suspended is True
+    h.emu.stop()

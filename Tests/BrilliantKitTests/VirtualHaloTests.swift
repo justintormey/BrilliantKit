@@ -363,6 +363,8 @@ final class VirtualHaloTests: XCTestCase {
     func testLC3MicrophoneReachesGemini() async throws {
         await connect()
         XCTAssertTrue(manager.capabilities.contains(.echoCancelling))
+        XCTAssertEqual(manager.firmwareVersion, "0.8.34-emulator")
+        XCTAssertNotNil(manager.firmwareAdvice, "the emulator reports a firmware older than 0.8.35")
         try await startTalking()
         try await until("microphone on") { (try await self.halo(["state": true])["mic"] as? Bool) == true }
         let state = try await halo(["state": true])

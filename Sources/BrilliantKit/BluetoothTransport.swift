@@ -304,6 +304,15 @@ extension BluetoothTransport: @preconcurrency CBPeripheralDelegate {
     }
 
     func peripheral(_ peripheral: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?) {
-        finishWrite(error.map { .failure($0) } ?? .success(()))
+        finishWrite(error.map { .failure(Self.writeError($0)) } ?? .success(()))
+    }
+
+    /// ATT 0x11, Insufficient Resources: the glasses' queue is full for now, so the write can be tried again.
+    nonisolated static func writeError(_ error: Error) -> Error {
+        let error = error as NSError
+        if error.domain == CBATTErrorDomain, error.code == CBATTError.Code.insufficientResources.rawValue {
+            return BrilliantError.glassesQueueFull
+        }
+        return error
     }
 }

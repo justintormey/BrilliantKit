@@ -8,6 +8,7 @@
                                      when the program asked for LC3 (bytes go in as given)
       {"picture": "<base64 image>"}  what the camera sees
       {"camera_error": true}         the next photo fails
+      {"display_wake_fail": n}       the next n tries to wake the lens fail
       {"drop": true}                 cut the link
       {"lens": true}                 reply: what is lit, and a PNG
       {"state": true}                reply: microphone and camera on or off, and the
@@ -102,6 +103,8 @@ class Glasses:
             self.emu.set_camera_image(base64.b64decode(command["picture"]))
         if "camera_error" in command:
             self.emu.inject_camera_capture_error()
+        if "display_wake_fail" in command:
+            self.emu.fail_display_wake(int(command["display_wake_fail"]))
         if "drop" in command and self.client:
             self.client.shutdown(socket.SHUT_RDWR)
         if "state" in command:

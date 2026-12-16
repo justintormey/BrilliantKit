@@ -5,12 +5,15 @@ detail these tests need. Used by bridge.py and test_halo_app.py.
   starts. Reads stay byte-accurate, as on firmware (lua_microphone.c), so
   halo_app.lua's own frame carry is what gets tested.
 - Sound: records the seed of every tone that played.
+- Display: `fail_display_wake(n)` makes the next n `power_save(false)` calls
+  raise, as a panel that is slow to come back after standby can.
 """
 from __future__ import annotations
 
 from typing import Any
 
 from halo_emulator import HaloEmulator
+from halo_emulator.display import DisplayBuffer
 from halo_emulator.stubs._lua import opt_integer
 from halo_emulator.stubs.microphone import MicrophoneStub
 from halo_emulator.stubs.sound import SoundStub
@@ -50,9 +53,26 @@ class ExtSoundStub(SoundStub):
         return result
 
 
+class ExtDisplayBuffer(DisplayBuffer):
+    def __init__(self) -> None:
+        super().__init__()
+        self.wake_failures = 0
+
+    def power_save(self, enable: object = None) -> bool | None:
+        if enable is False and self.wake_failures > 0:
+            self.wake_failures -= 1
+            raise RuntimeError("display did not wake")
+        return super().power_save(enable)
+
+
 class ExtHaloEmulator(HaloEmulator):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         # Swapped before the Lua runtime is built, so frame.* binds to these.
         self._microphone = ExtMicrophoneStub()
         self._sound = ExtSoundStub(self._stop_event)
+        self._display = ExtDisplayBuffer()
+
+    def fail_display_wake(self, count: int) -> None:
+        """The next `count` calls to power_save(false) raise."""
+        self._display.wake_failures = count
