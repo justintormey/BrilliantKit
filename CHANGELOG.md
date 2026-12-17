@@ -2,6 +2,15 @@
 
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [0.14.0] - 2026-12-17
+
+Firmware updates, as brilliant_sdk does them. Nothing that worked before changes.
+
+- **Halo over Bluetooth:** `BrilliantBle.otaFlashFirmware` (progress, a test boot with `confirm: false`, reboot) and `otaConfirm()`, ports of the SDK's `ota_flash_firmware` and `ota_confirm`, plus `otaImageState()`. `BluetoothTransport` opens Halo's MCUmgr SMP service when asked; `GlassesTransport` gained `openSMP`, `writeSMP` and `closeSMP`, with defaults that say it is not supported.
+- **New `CBOR`, `SMPClient`, `SMP` and `OTAError`:** ports of the SDK's `_smp.py`.
+- **Frame over Nordic DFU:** `FrameDFU` (packages read from Brilliant's zip), `BluetoothDFUChannel`, ported from the SDK's Flutter `BrilliantDfuDevice`. Not yet tried on a real Frame.
+- Tests: CBOR items and every packet of a flash match what the SDK's own `_smp.py` sends (`Tools/sdk-golden/make_smp_fixtures.py`); a simulated MCUboot checks that a test boot reverts unless confirmed; a simulated DFU bootloader checks objects, CRCs and the zip. A flash on a real Halo is still to do.
+
 ## [0.13.0] - 2026-12-17
 
 Motion, taps and camera controls, as brilliant_sdk has them. Nothing that worked before changes.

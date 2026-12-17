@@ -18,6 +18,11 @@ final class BluetoothTransport: NSObject, GlassesTransport {
     private var speaker: CBCharacteristic?
     private var linked = false
 
+    // Halo's MCUmgr SMP channel, opened for firmware updates.
+    private var smp: CBCharacteristic?
+    private var smpWaiter: CheckedContinuation<Void, Error>?
+    private var onSMPData: ((Data) -> Void)?
+
     // What to do once Bluetooth is on.
     private var wantsDiscovery = false
     private var wantedID: UUID?
@@ -122,6 +127,9 @@ final class BluetoothTransport: NSObject, GlassesTransport {
         tx = nil
         rx = nil
         speaker = nil
+        smp = nil
+        onSMPData = nil
+        finishSMP(.failure(BrilliantError.notConnected))
         finishWrite(.failure(BrilliantError.notConnected))
     }
 
@@ -165,6 +173,40 @@ final class BluetoothTransport: NSObject, GlassesTransport {
     func writeSpeakerNow(_ data: Data) {
         guard linked, let peripheral, let speaker else { return }
         peripheral.writeValue(data, for: speaker, type: .withoutResponse)
+    }
+
+    // MARK: SMP
+
+    func openSMP(onData: @escaping (Data) -> Void) async throws {
+        guard linked, let peripheral else { throw BrilliantError.notConnected }
+        guard smpWaiter == nil else { throw BrilliantError.busy }
+        onSMPData = onData
+        if let smp, smp.isNotifying { return }
+        try await withCheckedThrowingContinuation { continuation in
+            smpWaiter = continuation
+            peripheral.discoverServices([BrilliantUUIDs.service, CBUUID(string: SMP.serviceUUID)])
+            Task {
+                try? await Task.sleep(for: .seconds(5))
+                finishSMP(.failure(BrilliantError.timeout))
+            }
+        }
+    }
+
+    func writeSMP(_ data: Data) async throws {
+        guard linked, let peripheral, let smp else { throw BrilliantError.notConnected }
+        try await waitForRoom(on: peripheral)
+        peripheral.writeValue(data, for: smp, type: .withoutResponse)
+    }
+
+    func closeSMP() {
+        onSMPData = nil
+        if let smp, let peripheral, linked { peripheral.setNotifyValue(false, for: smp) }
+    }
+
+    private func finishSMP(_ result: Result<Void, Error>) {
+        let waiting = smpWaiter
+        smpWaiter = nil
+        waiting?.resume(with: result)
     }
 
     private func waitForRoom(on peripheral: CBPeripheral) async throws {
@@ -258,6 +300,13 @@ extension BluetoothTransport: @preconcurrency CBPeripheralDelegate {
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
+        if smpWaiter != nil {
+            // Asked for by openSMP, on a link that is already up.
+            guard let service = peripheral.services?.first(where: { $0.uuid == CBUUID(string: SMP.serviceUUID) }) else {
+                return finishSMP(.failure(BrilliantError.notSupported))
+            }
+            return peripheral.discoverCharacteristics([CBUUID(string: SMP.characteristicUUID)], for: service)
+        }
         guard let service = peripheral.services?.first(where: { $0.uuid == BrilliantUUIDs.service }) else {
             giveUp(peripheral, Self.explain(error) ?? "The glasses did not offer their app service.")
             return
@@ -269,6 +318,14 @@ extension BluetoothTransport: @preconcurrency CBPeripheralDelegate {
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
+        if service.uuid == CBUUID(string: SMP.serviceUUID) {
+            guard let found = service.characteristics?.first(where: { $0.uuid == CBUUID(string: SMP.characteristicUUID) }) else {
+                return finishSMP(.failure(BrilliantError.notSupported))
+            }
+            smp = found
+            peripheral.setNotifyValue(true, for: found)
+            return
+        }
         for characteristic in service.characteristics ?? [] {
             switch characteristic.uuid {
             case BrilliantUUIDs.txCharacteristic: tx = characteristic
@@ -289,6 +346,10 @@ extension BluetoothTransport: @preconcurrency CBPeripheralDelegate {
     func peripheral(
         _ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?
     ) {
+        if characteristic.uuid == CBUUID(string: SMP.characteristicUUID) {
+            if characteristic.isNotifying || error != nil { finishSMP(error.map { .failure($0) } ?? .success(())) }
+            return
+        }
         guard characteristic.uuid == BrilliantUUIDs.rxCharacteristic else { return }
         guard let error = error as NSError? else {
             linkIfReady()
@@ -311,6 +372,10 @@ extension BluetoothTransport: @preconcurrency CBPeripheralDelegate {
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
         guard error == nil, let data = characteristic.value else { return }
+        if characteristic.uuid == CBUUID(string: SMP.characteristicUUID) {
+            onSMPData?(data)
+            return
+        }
         onEvent?(.received(data))
     }
 

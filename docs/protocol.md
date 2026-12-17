@@ -150,6 +150,9 @@ Every public BrilliantKit type. "Kit" means brilliant_sdk has no counterpart.
 | `send_break_signal()`, `send_reset_signal()`, `send_remove_signal()` | `sendBreakSignal()`, `sendResetSignal()`, `sendRemoveSignal()`; codes in `BrilliantSignal` |
 | `upload_file(local, frame_file)`, `upload_file_from_string(content, frame_file)` | `uploadFile(_:framePath:)`, `uploadFileFromString(_:framePath:)` |
 | `drain_print_channel()` | `drainPrintChannel(quiet:maxTotal:)` |
+| `ota_flash_firmware(firmware, progress_handler=, confirm=, reboot=, chunk_size=)`, `ota_confirm()` | `otaFlashFirmware(_:progress:confirm:reboot:chunkSize:)`, `otaConfirm()`; kit: `otaImageState()` |
+| `_smp`: `SmpClient`, `cbor_encode`, `cbor_decode`, `OtaError` | `SMPClient`, `CBOR` (`encoded()`, `CBOR.decode(_:)`), `SMP`, `OTAError` |
+| Flutter `BrilliantDfuDevice.updateFirmware` (Frame) | `FrameDFU.update(_:over:progress:)`, `FrameDFU.Package`, `BluetoothDFUChannel`, `FrameDFUChannel` (untested on a real Frame) |
 | file listing helpers | `listFiles(_:)` → `[GlassesFile]`, `removeFile(_:)`, `renameFile(_:to:)`, `makeDirectory(_:)`, `readFile(_:)` |
 | print and data handlers | `printResponseHandler`, `dataResponseHandler`, `disconnectHandler` |
 | Bleak | `GlassesTransport` (protocol), `GlassesTransportEvent`, `DiscoveredGlasses`, `BrilliantUUIDs`; `EmulatorTransport` (kit: a virtual Halo over TCP) |

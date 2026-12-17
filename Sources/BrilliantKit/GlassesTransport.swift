@@ -56,6 +56,14 @@ public protocol GlassesTransport: AnyObject {
     func writeSpeakerNow(_ data: Data)
     /// Called when there is room for speaker writes again.
     var onSpeakerRoom: (() -> Void)? { get set }
+
+    /// Opens Halo's MCUmgr SMP channel for a firmware update; its notifications go to
+    /// `onData`. Throws `notSupported` when the glasses offer no SMP service.
+    func openSMP(onData: @escaping (Data) -> Void) async throws
+    /// Writes one SMP packet, without response.
+    func writeSMP(_ data: Data) async throws
+    /// Stops the SMP notifications.
+    func closeSMP()
 }
 
 /// So that other conformers keep compiling: no paced speaker by default.
@@ -66,4 +74,7 @@ public extension GlassesTransport {
         get { nil }
         set {}
     }
+    func openSMP(onData: @escaping (Data) -> Void) async throws { throw BrilliantError.notSupported }
+    func writeSMP(_ data: Data) async throws { throw BrilliantError.notSupported }
+    func closeSMP() {}
 }

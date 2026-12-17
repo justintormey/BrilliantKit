@@ -11,7 +11,8 @@ BrilliantKit is MIT licensed, except for the parts below: code derived from work
 | `Sources/BrilliantKit/Resources/halo_app.lua`, `chunk_size` | `audio.lua` in `brilliant_msg`, part of [brilliant_sdk](https://github.com/brilliantlabsAR/brilliant_sdk) (2025) |
 | `Sources/BrilliantKit/Resources/sdk-lua/*.lua`, unmodified (see its `VENDORED.md`) | `brilliant_msg/lua/` in [brilliant_sdk](https://github.com/brilliantlabsAR/brilliant_sdk), commit `88255834` (2025) |
 | `Tests/BrilliantKitTests/Fixtures/plain_text_frame_app.lua`, `sprite_frame_app.lua`, `compressed_prog_sprite_frame_app.lua`, unmodified | `brilliant_msg/examples/lua/` in [brilliant_sdk](https://github.com/brilliantlabsAR/brilliant_sdk), commit `88255834` (2025) |
-| `BrilliantBle`, `BrilliantMsg` and the `Tx*`/`Rx*` message types: Swift ports of the API and wire format | `brilliant_ble` and `brilliant_msg` in the same project (2025) |
+| `BrilliantBle`, `BrilliantMsg`, the `Tx*`/`Rx*` message types, the text layouts, `Heading`, `MagCalibration`, `CBOR`, `SMPClient` and the Halo firmware update: Swift ports of the API, algorithms and wire format | `brilliant_ble` (with `_smp.py`) and `brilliant_msg` (with `heading.py`, `calibration.py`) in the same project (2025) |
+| `FrameDFU`, `BluetoothDFUChannel`: a Swift port of the Frame firmware update | `brilliant_dfu_device.dart` in the same project's Flutter `brilliant_ble` (2025) |
 | `Tests/BrilliantKitTests/Fixtures/sdk-images/*.png`, unmodified (`rings_depth1.png` is `rings_1bit.png` saved at 1 bit a pixel) | `brilliant_msg/examples/images/` in the same project, commit `88255834` (2025) |
 
 ```

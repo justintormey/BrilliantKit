@@ -45,6 +45,14 @@ private func drawingOnHalo(_ glasses: BrilliantManager, jpeg: Data) async throws
 }
 
 @MainActor
+private func firmwareUpdate(_ glasses: BrilliantManager, signedImageURL: URL) async throws {
+    let image = try Data(contentsOf: signedImageURL)   // zephyr.signed.bin
+    try await glasses.ble.otaFlashFirmware(image, progress: { sent, total in print(sent * 100 / total, "%") }, confirm: false)
+    // Halo reboots into the new firmware. Once reconnected and happy with it:
+    try await glasses.ble.otaConfirm()
+}
+
+@MainActor
 private func motionOnHalo(_ glasses: BrilliantManager) async throws {
     let calibration = MagCalibration()   // Halo's default alignment; or MagCalibration.load(from:)
     glasses.onIMU = { reading in
