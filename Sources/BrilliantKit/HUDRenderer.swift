@@ -2,7 +2,7 @@ import UIKit
 
 /// Mic indicator state for the glasses HUD.
 ///
-/// Part of `HUDRenderer`, which is not ready on Halo. May become internal before 1.0.
+/// Part of `HUDRenderer`.
 public enum HUDMicState {
     /// Drawn as `mic.fill`.
     case listening
@@ -14,7 +14,7 @@ public enum HUDMicState {
 
 /// Camera indicator state for the glasses HUD.
 ///
-/// Part of `HUDRenderer`, which is not ready on Halo. May become internal before 1.0.
+/// Part of `HUDRenderer`.
 public enum HUDCameraState {
     /// Drawn as `camera` (outline).
     case idle
@@ -29,8 +29,7 @@ public enum HUDCameraState {
 /// A 1-bit-per-pixel bitmap destined for the Frame display.
 /// `packed` is row-major, MSB-first, 1 = lit (white), 0 = void/transparent.
 ///
-/// Low-level and not ready: bitmaps do not draw on Halo yet (see
-/// `BrilliantManager.displayBitmap`). May become internal before 1.0.
+/// Shown with `BrilliantManager.displayBitmap`.
 public struct FrameBitmap: Sendable {
     /// Width in pixels.
     public let width: Int
@@ -46,8 +45,7 @@ public struct FrameBitmap: Sendable {
 /// gives full icon access + trivial slashes, and is verifiable before it ever
 /// reaches the lens. White = lit pixels; black = see-through.
 ///
-/// Not ready on Halo: bitmaps do not draw there yet, and neither glasses
-/// program shows one. May become internal before 1.0.
+/// Show the result with `BrilliantManager.displayBitmap`.
 public enum HUDRenderer {
 
     /// Draws the mic icon on the left and the camera icon on the right, and

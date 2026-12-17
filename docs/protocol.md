@@ -38,7 +38,7 @@ As brilliant_sdk:
 `Tests/BrilliantKitTests/SDKGoldenTests.swift` checks these byte for byte against
 writes recorded from the SDK's own Python code (`Tools/sdk-golden/make_fixtures.py`).
 
-## Message codes (kit protocol 3)
+## Message codes (kit protocol 4)
 
 Codes the SDK uses keep the SDK's meaning. BrilliantKit's own messages use
 `0x80`-`0x8F` (phone to glasses) and `0x90`-`0x9F` (glasses to phone), which the
@@ -58,6 +58,7 @@ SDK does not use.
 | `0x84` | `speaker` | `[command, …]` | kit |
 | `0x85` | `standby` | policy | kit |
 | `0x86` | `wake` | empty | kit |
+| `0x87` | `draw` | `[op][arguments]` repeated (`LensDrawing`, below) | kit |
 
 ### Glasses to phone (`KitReport`)
 
@@ -71,16 +72,40 @@ SDK does not use.
 | `0x09` | `tap` | `[1 single, 2 double, 3 triple]` | `tap.lua` (`RxTap`) |
 | `0x0B` | `click` | `[1 single, 2 double, 3 long]` (`ClickType`) | `RxClick` |
 | `0x0C` | `battery` | `[level, charging]` | `battery.lua` |
-| `0x90` | `ready` | `[3, capabilities, firmware…]` | kit |
+| `0x90` | `ready` | `[4, capabilities, firmware…]` | kit |
 | `0x91` | `notice` | `[kind, text…]` | kit |
 | `0x92` | `speakerStats` | 5 × big-endian `UInt32` | kit |
 | `0x93` | `standbyEntered` | `[reason]` | kit |
 | `0x94` | `keepalive` | `[wake source]` | kit |
 | `0x95` | `micGap` | `[frames lost]` | kit |
 | `0x96` | `micStarted` | `[codec, rate/1000]` | kit |
+| `0x97` | `displayState` | `[brightness 0-100]` | kit |
 
-A program that answers `ready` with a protocol below 3 (or sends the old `0x0A`
+A program that answers `ready` with a protocol below 4 (or sends the old `0x0A`
 ready) is stale, and the manager uploads `halo_app.lua` again.
+
+### Drawing (`draw`, 0x87)
+
+`BrilliantManager.draw(_:)` sends `LensDrawing`s as `[op][arguments]`, repeated.
+Numbers are big-endian, colours `0xRRGGBB` in 3 bytes, positions 1-based as in
+`frame.display`. A drawing the glasses cannot do comes back as `notice` kind 6.
+
+| Op | Drawing | Arguments |
+|---|---|---|
+| 0 | `clear` | none |
+| 1 | `pixel` | x, y (u16), colour |
+| 2 | `line` | x0, y0, x1, y1 (u16), colour |
+| 3 | `rect` | x, y, width, height (u16), colour, filled (u8) |
+| 4 | `circle` | x, y, radius (u16), colour, filled (u8) |
+| 5 | `polygon` | count (u8), count × (x, y) (u16), colour |
+| 6 | `text` | x, y (u16), colour, font, size, scale (u8), length (u16), UTF-8 |
+| 7 | `paletteColor` | index, r, g, b (u8) |
+| 8 | `sprite` | x, y (u16), palette offset (u8), length (u16), `TxSprite.pack()` |
+| 9 | `brightness` | 0-100 (u8) |
+| 10 | (`brightness()`) | none; the glasses answer `displayState` |
+
+Compressed sprites are LZ4 frames, decompressed on the glasses with
+`frame.compression`.
 
 ## Name map
 
@@ -121,7 +146,13 @@ Every public BrilliantKit type. "Kit" means brilliant_sdk has no counterpart.
 | `register_data_response_handler(subscriber, codes, handler)`, `unregister_data_response_handler(subscriber)` | `registerDataResponseHandler(_:codes:handler:)`, `unregisterDataResponseHandler(_:)`; also `messages(codes:)` as an `AsyncStream` |
 | `TxPlainText`, `TxCode`, `TxCaptureSettings` (`pack()`) | `TxPlainText`, `TxCode`, `TxCaptureSettings` (`pack()`), all `TxMessage` |
 | `RxPhoto`, `RxAudio` (`to_wav_bytes`), `RxTap`, `RxClick`, click types | `RxPhoto`, `RxAudio` (`toWavBytes`), `RxTap`, `RxClick`, `ClickType` |
-| `TxSprite`, `TxTextPage`, `RxIMU`, exposure and metering messages | not yet (0.12.0 and 0.13.0) |
+| `TxSprite` (`from_indexed_png_bytes`, `from_image_bytes`, `bpp`, `pack()`) | `TxSprite` (`fromIndexedPngBytes(_:compress:)`, `fromImageBytes(_:maxPixels:compress:)`, `fromImage(_:maxPixels:compress:)`, `bpp`, `pack()`); `SpriteError` |
+| `TxSpriteCoords`, `TxImageSpriteBlock` (`sprite_lines`) | `TxSpriteCoords`, `TxImageSpriteBlock` (`spriteLines`) |
+| `TxTextSpriteBlock` (`create_text_sprites`) | `TxTextSpriteBlock` (`createTextSprites(_:)`) |
+| `TextLayout`, `RectangularTextLayout`, `CircularTextLayout` (`get_line_layout`) | `TextLayout` (protocol), `RectangularTextLayout`, `CircularTextLayout` (`lineLayout(lineY:lineHeight:)`); `TextAlign` |
+| `TxTextPage` (`measure_next_page`, `rasterize_next_page`, `has_more_text`), `PageData` (`rasterize`, `pack`, `to_png_bytes`) | `TxTextPage` (`measureNextPage()`, `rasterizeNextPage()`, `hasMoreText`), `PageData` (`rasterize()`, `pack()`, `pngData()`, `lineOffsets`) |
+| `lz4.frame` (a dependency) | `LZ4` (`compressFrame(_:)`, `decompressFrame(_:)`) |
+| `RxIMU`, exposure and metering messages | not yet (0.13.0) |
 
 ### Audio
 
@@ -143,7 +174,8 @@ Every public BrilliantKit type. "Kit" means brilliant_sdk has no counterpart.
 | `HaloPowerState`, `HaloStandbyPolicy`, `HaloWakeSource` | Standby and wake. |
 | `HaloPan` | Moving the lens image. |
 | `LensLayout`, `LensRow`, `LensColor` | Text rows for the lens. |
-| `FrameBitmap`, `HUDRenderer`, `HUDMicState`, `HUDCameraState` | Frame bitmaps. |
+| `FrameBitmap`, `HUDRenderer`, `HUDMicState`, `HUDCameraState` | 1-bit bitmaps (`displayBitmap`, Halo and Frame). |
+| `LensDrawing`, `LensPoint`, `LensFont` | Drawing on Halo's lens: `draw(_:)`, `showSprite`, `showTextPage`, `setBrightness`, `brightness()`. |
 | `GlassesStatus`, `GlassesStatusPill`, `GlassesStatusSection` | SwiftUI status and pairing views. |
 | `GlassesFile` | An entry from `listFiles`. |
 

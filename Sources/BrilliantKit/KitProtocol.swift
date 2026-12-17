@@ -28,6 +28,8 @@ public enum KitCommand: UInt8, Sendable, CaseIterable {
     case standby = 0x85
     /// Halo: empty; any write wakes standby.
     case wake = 0x86
+    /// Halo: the app's own drawing, `[op][arguments]` repeated (`LensDrawing`); op 10 asks for `displayState`.
+    case draw = 0x87
 }
 
 /// Messages from the kit's glasses program. Codes from the SDK's Lua libraries
@@ -64,8 +66,10 @@ public enum KitReport: UInt8, Sendable, CaseIterable {
     case micGap = 0x95
     /// `[codec][rate/1000]`: a microphone stream starts; its sound follows on `micData`.
     case micStarted = 0x96
+    /// `[brightness 0-100]`: the answer to `BrilliantManager.brightness()`.
+    case displayState = 0x97
 }
 
 /// The kit program's protocol version, sent in `KitReport.ready`. A program that
 /// reports less is replaced.
-let kitProtocolVersion: UInt8 = 3
+let kitProtocolVersion: UInt8 = 4

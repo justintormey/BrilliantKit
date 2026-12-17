@@ -44,7 +44,8 @@ class Client:
 
 def ble_for(kind, mtu):
     ble = BrilliantBle()
-    # The SDK's default handlers take no argument but are called with one; quiet them.
+    # BrilliantBle.__init__'s placeholder handlers take no argument; connect() replaces
+    # them with one-argument ones, but this stand-in skips connect(), so set those here.
     ble._user_data_response_handler = ble._user_print_response_handler = lambda *_: None
     ble._client = Client(ble, mtu)
     ble._type = kind

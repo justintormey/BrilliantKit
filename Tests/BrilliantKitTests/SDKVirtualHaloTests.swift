@@ -114,4 +114,90 @@ final class SDKVirtualHaloTests: XCTestCase {
         let sum: Int = bytes.reduce(0) { (total: Int, byte: UInt8) -> Int in (total * 31 + Int(byte)) % 1_000_000_007 }
         try await until("the whole message arrived") { self.printed.contains("66:\(payload.count):\(sum)") }
     }
+
+    // MARK: - Display (0.12.0)
+
+    private static let fixtures = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("Fixtures")
+
+    /// The SDK's examples clear nothing first; the fixture script cleared its fresh
+    /// emulator the same way, so both start from the same lens.
+    private func startExample(_ app: String, libs: [String]) async throws {
+        _ = try await msg.ble.sendLua("frame.display.clear() frame.display.set_font(0, 8, 1)")
+        try await msg.uploadStdLuaLibs(libs)
+        try await msg.uploadFrameApp(Self.fixtures.appendingPathComponent(app))
+        try await msg.startFrameApp()
+        msg.attachPrintResponseHandler { [unowned self] in printed.append($0.trimmingCharacters(in: .newlines)) }
+    }
+
+    /// brilliant_msg/examples/sprite_ind_png.py with Swift sprites: the lens
+    /// matches Python's render of the same picture pixel for pixel.
+    func testTheSDKSpriteExampleShowsWhatPythonShows() async throws {
+        let renders = try SDKDisplayTests.fixture().renders["sprite_frame_app"] ?? []
+        XCTAssertEqual(renders.count, 4)
+        try await startExample("sprite_frame_app.lua", libs: ["data", "sprite"])
+        for render in renders {
+            try await msg.sendMessage(0x20, TxSprite.fromIndexedPngBytes(SDKDisplayTests.image(render.name)))
+            try await until("\(render.name) as Python shows it") {
+                (try await self.lens()["sha256"] as? String) == render.framebufferSha256
+            }
+        }
+        XCTAssertEqual(printed, [], "no Lua errors")
+        msg.detachPrintResponseHandler()
+        try await msg.stopFrameApp()
+    }
+
+    /// brilliant_msg/examples/compressed_sprite_ind_png.py: the kit's LZ4 strips,
+    /// decompressed by the glasses, give Python's render.
+    func testTheSDKCompressedSpriteExampleShowsWhatPythonShows() async throws {
+        let renders = try SDKDisplayTests.fixture().renders["compressed_prog_sprite_frame_app"] ?? []
+        XCTAssertEqual(renders.count, 3)
+        try await startExample("compressed_prog_sprite_frame_app.lua", libs: ["data", "image_sprite_block"])
+        for render in renders {
+            let block = TxImageSpriteBlock(image: try TxSprite.fromIndexedPngBytes(SDKDisplayTests.image(render.name), compress: true))
+            try await msg.sendMessage(0x20, block)
+            for line in block.spriteLines { try await msg.sendMessage(0x20, line) }
+            try await until("\(render.name) as Python shows it") {
+                (try await self.lens()["sha256"] as? String) == render.framebufferSha256
+            }
+        }
+        XCTAssertEqual(printed, [], "no Lua errors")
+        msg.detachPrintResponseHandler()
+        try await msg.stopFrameApp()
+    }
+
+    /// A circular TxTextPage through the SDK's text_page.lua: nothing lands outside the round lens.
+    func testACircularTextPageThroughTheSDKsTextPageLibrary() async throws {
+        _ = try await msg.ble.sendLua("frame.display.clear()")
+        try await msg.uploadStdLuaLibs(["data", "text_page"])
+        try await msg.uploadFrameApp(source: """
+            local data = require('data.min')
+            local text_page = require('text_page.min')
+            local page = nil
+            frame.display.power_save(false)
+            print('ready')
+            while true do
+                for _, item in ipairs(data.process_raw_items()) do
+                    page = text_page.parse_text_page(item[2], page)
+                    if text_page.is_complete(page) then
+                        frame.display.clear()
+                        text_page.draw(page)
+                        print('drawn ' .. page.num_lines)
+                    end
+                end
+                frame.sleep(0.005)
+            end
+            """)
+        msg.attachPrintResponseHandler { [unowned self] in printed.append($0.trimmingCharacters(in: .newlines)) }
+        try await msg.startFrameApp()
+        let pages = TxTextPage(layout: CircularTextLayout(fontSize: 22),
+                               text: String(repeating: "The quick brown fox jumps over the lazy dog. ", count: 12))
+        let page = try XCTUnwrap(pages.rasterizeNextPage())
+        try await msg.sendMessage(0x20, page.pack())
+        for sprite in page.rasterizedSprites { try await msg.sendMessage(0x20, sprite) }
+        try await until("the page drawn") { self.printed.contains("drawn \(page.rasterizedSprites.count)") }
+        let lens = try await lens()
+        XCTAssertGreaterThan(lens["lit"] as? Int ?? 0, 1000)
+        XCTAssertEqual(lens["outside"] as? Int, 0, "no line crosses the round edge")
+        XCTAssertTrue(pages.hasMoreText, "the rest goes to the next page")
+    }
 }

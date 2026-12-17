@@ -15,7 +15,8 @@
       {"battery": 40}                the battery level the firmware reports
       {"charging": true}             on or off the charger
       {"drop": true}                 cut the link
-      {"lens": true}                 reply: what is lit ("lit" pixels, "rows" bands, "box"), and a PNG
+      {"lens": true}                 reply: what is lit ("lit" pixels, "rows" bands, "box"), the
+                                     framebuffer's "sha256" (RGB bytes) and a PNG
       {"state": true}                reply: microphone, camera and speaker on or off,
                                      the microphone's encoder, aec, voice and gain, and
                                      "standby", "wakeup_source", "standby_entries" and
@@ -33,6 +34,7 @@ speaker's audio characteristic. It does not copy radio timing, pairing or
 memory limits.
 """
 import base64
+import hashlib
 import io
 import json
 import logging
@@ -164,7 +166,8 @@ class Glasses:
             png = io.BytesIO()
             seen.save(png, "PNG")
             return {"lit": sum(v > 0 for v in gray.getdata()), "outside": sum(v > 0 for v in outside.getdata()),
-                    "rows": self.rows(gray), "box": list(gray.getbbox() or []), "png": base64.b64encode(png.getvalue()).decode()}
+                    "rows": self.rows(gray), "box": list(gray.getbbox() or []),
+                    "sha256": hashlib.sha256(picture.tobytes()).hexdigest(), "png": base64.b64encode(png.getvalue()).decode()}
         return {"ok": True}
 
     @staticmethod

@@ -29,6 +29,21 @@ private func glassesOnly() async throws {
     glasses.onButtonSingle = { print("pressed") }
 }
 
+@MainActor
+private func drawingOnHalo(_ glasses: BrilliantManager, jpeg: Data) async throws {
+    try await glasses.draw([
+        .clear,
+        .circle(center: LensPoint(x: 128, y: 128), radius: 60, color: 0x4DD2FF),
+        .text("12:30", at: LensPoint(x: 89, y: 120), font: .bold, size: 16),
+    ])
+    let picture = try TxSprite.fromImageBytes(jpeg, maxPixels: 128 * 128, compress: true)
+    try await glasses.showSprite(picture, at: LensPoint(x: 65, y: 65))
+
+    let pages = TxTextPage(layout: CircularTextLayout(fontSize: 22), text: "A longer note, laid out to fit the round lens.")
+    if let page = pages.rasterizeNextPage() { try await glasses.showTextPage(page) }
+    try await glasses.setBrightness(50)
+}
+
 private struct TalkView: View {
     let apiKey: String                      // The user's own key, kept in the Keychain.
     @State private var glasses = BrilliantManager()

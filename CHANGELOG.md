@@ -2,6 +2,16 @@
 
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [0.12.0] - 2026-12-17
+
+Pictures and text on the lens, as brilliant_sdk draws them. Nothing that worked before changes.
+
+- **New display messages, with the SDK's names and bytes:** `TxSprite` (from an indexed PNG, byte for byte as the SDK packs it, or from any image, quantized to 16 colours), `TxSpriteCoords`, `TxImageSpriteBlock`, `TxTextSpriteBlock`, `TxTextPage` with `PageData`, and `RectangularTextLayout` and `CircularTextLayout` for Halo's round lens. Text is drawn with CoreText in any installed or bundled font.
+- **New `LZ4`:** frames the glasses' `frame.compression` reads, so sprites can be sent compressed, as in the SDK's compressed examples.
+- **Drawing with `BrilliantManager` on Halo:** `draw(_:)` with `LensDrawing` (clear, pixels, lines, rectangles, circles, polygons, text in the built-in fonts, palette colours, sprites, brightness), `showSprite`, `showTextPage`, `setBrightness` and `brightness()`. `displayBitmap` now draws on Halo too. Text rows shown after a drawing start from a clear lens.
+- Kit protocol 4: a new `draw` command (0x87) and `displayState` report (0x97). Glasses still running the 0.11 program are updated on the next connect.
+- Tests: the SDK's own sprite examples (plain and LZ4-compressed) run from Swift on the virtual Halo and leave the lens exactly as Python's messages do; a circular text page stays inside the round lens and carries on to a next page; the kit's drawing commands in `test_halo_app.py`.
+
 ## [0.11.0] - 2026-12-17
 
 **Breaking:** BrilliantKit speaks brilliant_sdk's protocol. Apps that only use `BrilliantManager`'s calls and callbacks need no change; apps that used the message codes do. Full name map, code table and migration: `docs/protocol.md`.

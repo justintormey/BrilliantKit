@@ -247,6 +247,7 @@ public final class BrilliantManager {
     private var lastWrite: Task<Void, Error>?
     private var readyWaiter: (id: UUID, continuation: CheckedContinuation<Void, Error>)?
     private var photoWaiter: (id: UUID, continuation: CheckedContinuation<Data, Error>)?
+    private var brightnessWaiters: [(id: UUID, continuation: CheckedContinuation<Int, Error>)] = []
     private var photo = PhotoAssembler()
     private var micDecoder = LC3MicDecoder()
     /// The running microphone stream sends LC3 (from the glasses' `micStarted`).
@@ -453,6 +454,7 @@ public final class BrilliantManager {
         lastWrite = nil
         finishReady(.failure(BrilliantError.notConnected))
         finishPhoto(.failure(BrilliantError.notConnected))
+        finishBrightness(.failure(BrilliantError.notConnected))
     }
 
     private func handle(_ event: GlassesTransportEvent) {
@@ -1000,19 +1002,110 @@ public final class BrilliantManager {
         try await send(.textDisplay, TxPlainText(text: text).pack())
     }
 
-    /// Draws a 1-bit bitmap. Neither glasses program in use can show one yet.
-    ///
-    /// Not ready: throws `notSupported` on Halo, where bitmaps do not draw yet.
-    /// It may become internal before 1.0.
+    /// Draws a 1-bit bitmap, lit pixels white, at 1-based `x`, `y`. On Frame the
+    /// app's own Frame program must handle it (code 0x20).
     public func displayBitmap(_ bitmap: FrameBitmap, x: Int = 16, y: Int = 16) async throws {
         guard connectionState == .ready else { throw BrilliantError.notReady }
-        guard !isHalo else { throw BrilliantError.notSupported }
+        if isHalo {
+            let rowBytes = (bitmap.width + 7) / 8
+            var pixels = Data(capacity: bitmap.width * bitmap.height)
+            let packed = [UInt8](bitmap.packed)
+            for row in 0 ..< bitmap.height {
+                for column in 0 ..< bitmap.width {
+                    let at = row * rowBytes + column / 8
+                    pixels.append(at < packed.count && packed[at] & UInt8(0x80 >> (column % 8)) != 0 ? 1 : 0)
+                }
+            }
+            let sprite = TxSprite(width: bitmap.width, height: bitmap.height, numColors: 2,
+                                  paletteData: Data([0, 0, 0, 255, 255, 255]), pixelData: pixels)
+            try await draw([.sprite(sprite, at: LensPoint(x: max(1, x), y: max(1, y)))])
+            return
+        }
         var payload = Data()
         for value in [max(1, x), max(1, y), bitmap.width] {
             payload.append(UInt8((value >> 8) & 0xFF))
             payload.append(UInt8(value & 0xFF))
         }
         try await send(.hudBitmap, payload + bitmap.packed)
+    }
+
+    // MARK: - Drawing
+
+    /// The most one DRAW message carries: data.lua's length is 16 bits.
+    static let drawMessageLimit = 65_535
+
+    /// Draws on Halo's lens with `frame.display`, in order: shapes, text in the
+    /// built-in fonts, sprites, palette colours and brightness. The drawings stay
+    /// until `.clear`, `show(_:)` or `clearDisplay()`; text rows shown after them
+    /// start from a clear lens. Long lists go in several messages.
+    ///
+    /// Throws `notReady` unless `.ready`, `notSupported` on Frame, and
+    /// `payloadTooLarge` for one drawing over 64 KB (a sprite: send it compressed
+    /// or in a `TxImageSpriteBlock`'s strips). A drawing the glasses cannot do is
+    /// reported through `onEvent`.
+    public func draw(_ drawings: [LensDrawing]) async throws {
+        guard connectionState == .ready else { throw BrilliantError.notReady }
+        guard isHalo else { throw BrilliantError.notSupported }
+        let packed = drawings.map { $0.pack() }
+        guard packed.allSatisfy({ $0.count <= Self.drawMessageLimit }) else { throw BrilliantError.payloadTooLarge }
+        if drawings.contains(where: { if case .brightness = $0 { false } else if case .paletteColor = $0 { false } else { true } }) {
+            // The lens now shows the app's drawing: an older screen still waiting is dropped,
+            // and a lens retry does not bring old rows back.
+            lensScreen &+= 1
+            lastRows = nil
+            lensRetryTask?.cancel()
+            lensRetryTask = nil
+        }
+        var batch = Data()
+        for bytes in packed {
+            if batch.count + bytes.count > Self.drawMessageLimit {
+                try await send(.draw, batch)
+                batch = Data()
+            }
+            batch.append(bytes)
+        }
+        if !batch.isEmpty { try await send(.draw, batch) }
+    }
+
+    /// A sprite on Halo's lens at 1-based `at`, over what is there (index 0 is see-through).
+    public func showSprite(_ sprite: TxSprite, at point: LensPoint = LensPoint(x: 1, y: 1), paletteOffset: Int = 0) async throws {
+        try await draw([.sprite(sprite, at: point, paletteOffset: paletteOffset)])
+    }
+
+    /// One page of `TxTextPage` on a clear lens. Rasterizes it first if needed.
+    public func showTextPage(_ page: PageData) async throws {
+        page.rasterize()
+        let lines = zip(page.lineOffsets, page.rasterizedSprites).map { offset, sprite in
+            LensDrawing.sprite(sprite, at: LensPoint(x: offset.x + 1, y: offset.y + 1))
+        }
+        try await draw([.clear] + lines)
+    }
+
+    /// Sets the lens brightness, 0 to 100. Halo only.
+    public func setBrightness(_ percent: Int) async throws {
+        try await draw([.brightness(percent)])
+    }
+
+    /// The lens brightness the glasses report, 0 to 100. Halo only; `timeout` after 3 seconds.
+    public func brightness() async throws -> Int {
+        guard connectionState == .ready else { throw BrilliantError.notReady }
+        guard isHalo else { throw BrilliantError.notSupported }
+        let id = UUID()
+        return try await withCheckedThrowingContinuation { continuation in
+            brightnessWaiters.append((id, continuation))
+            Task {
+                do { try await send(.draw, Data([10])) } catch { finishBrightness(.failure(error), id: id) }
+                try? await Task.sleep(for: .seconds(3))
+                finishBrightness(.failure(BrilliantError.timeout), id: id)
+            }
+        }
+    }
+
+    /// Answers one waiter (`id`), or all of them.
+    private func finishBrightness(_ result: Result<Int, Error>, id: UUID? = nil) {
+        let finished = brightnessWaiters.filter { id == nil || $0.id == id }
+        brightnessWaiters.removeAll { id == nil || $0.id == id }
+        for waiter in finished { waiter.continuation.resume(with: result) }
     }
 
     // MARK: - Messages
@@ -1135,6 +1228,9 @@ public final class BrilliantManager {
             // Halo: [1 single, 2 double, 3 triple]. Frame's SDK tap.lua sends no kind: one tap.
             tapped(Int(payload.first ?? 1))
 
+        case .displayState:
+            finishBrightness(.success(Int(payload.first ?? 0)))
+
         case .notice:
             noticed(code: payload.first ?? 0, text: String(decoding: payload.dropFirst(), as: UTF8.self))
 
@@ -1195,6 +1291,8 @@ public final class BrilliantManager {
             speaker.failed(text)
         case 5:
             retryLens()
+        case 6:
+            break   // a drawing failed; logged above
         default: break
         }
     }

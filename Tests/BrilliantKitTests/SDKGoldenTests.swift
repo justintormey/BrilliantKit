@@ -133,7 +133,7 @@ final class SDKGoldenTests: XCTestCase {
     }
 }
 
-private extension Data {
+extension Data {
     var hex: String { map { String(format: "%02x", $0) }.joined() }
     init(hex: String) {
         var bytes: [UInt8] = []

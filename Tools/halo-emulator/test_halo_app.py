@@ -20,10 +20,11 @@ ACK = 0x01
 MIC_DATA, MIC_END, PHOTO_DATA, PHOTO_END = 5, 6, 7, 8
 TAP, CLICK, BATTERY = 0x09, 0x0B, 0x0C
 READY, NOTICE, SPEAKER_STATS, STANDBY_ENTERED, KEEPALIVE = 0x90, 0x91, 0x92, 0x93, 0x94
-MIC_GAP, MIC_STARTED = 0x95, 0x96
+MIC_GAP, MIC_STARTED, DISPLAY_STATE = 0x95, 0x96, 0x97
 # Phone to glasses: TxCaptureSettings, then the kit's own (KitCommand in Swift)
 TAKE_PHOTO = 0x0D
 SCREEN, BUTTON_SEEN, PAN, MIC, SPEAKER, STANDBY, WAKE = 0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86
+DRAW = 0x87
 # TxCaptureSettings(resolution=640, quality_index=2).pack()
 PHOTO = bytes([2, 0x01, 0x40, 0x00, 0x8C, 0])
 
@@ -121,7 +122,7 @@ def halo(tmp_path):
 
 def test_ready_message_and_battery(halo):
     ready = halo.sent(READY)[0]
-    assert ready[1] == 3
+    assert ready[1] == 4
     assert ready[2] & 0b10  # the emulator has an echo canceller
     assert ready[3:].decode() == "0.8.34-emulator"
     assert until(lambda: halo.sent(BATTERY))
@@ -1014,3 +1015,87 @@ def test_wake_for_a_message_sent_while_settling(halo):
     halo.send(screen((60, 60, 0, "STRAIGHT AWAY")))
     assert until(lambda: keepalives(halo, 4))
     assert until(halo.lit)  # the message was kept, not lost
+
+
+# DRAW: the app's own drawing (BrilliantManager.draw, LensDrawing in Swift)
+
+def u16(*values):
+    return b"".join(struct.pack(">H", v) for v in values)
+
+
+def rgb(colour):
+    return colour.to_bytes(3, "big")
+
+
+def sprite_bytes(width, height, pixels, palette=b"\x00\x00\x00\xff\x00\x00", compressed=None):
+    """TxSprite.pack() for 1 bit a pixel; `compressed` replaces the packed pixels."""
+    packed = bytearray((len(pixels) + 7) // 8)
+    for i, p in enumerate(pixels):
+        packed[i // 8] |= (p & 1) << (7 - i % 8)
+    body = compressed(bytes(packed)) if compressed else bytes(packed)
+    return u16(width, height) + bytes([1 if compressed else 0, 1, len(palette) // 3]) + palette + body
+
+
+def drawn(halo, payload):
+    halo.send(message(DRAW, payload))
+    time.sleep(0.3)
+    return halo.emu.get_framebuffer().convert("RGB")
+
+
+def test_draw_shapes_and_text(halo):
+    picture = drawn(halo, bytes([0])
+                    + bytes([3]) + u16(11, 21, 20, 10) + rgb(0xFF0000) + b"\x01"
+                    + bytes([4]) + u16(101, 101, 10) + rgb(0x00FF00) + b"\x01"
+                    + bytes([2]) + u16(1, 200, 50, 200) + rgb(0x0000FF)
+                    + bytes([1]) + u16(250, 5) + rgb(0xFFFFFF)
+                    + bytes([5, 3]) + u16(150, 10, 170, 10, 160, 30) + rgb(0xFFFF00)
+                    + bytes([6]) + u16(20, 150) + rgb(0xFFFFFF) + bytes([1, 16, 1]) + u16(2) + b"Hi")
+    assert picture.getpixel((15, 25)) == (255, 0, 0)  # 1-based: rect from (10, 20)
+    assert picture.getpixel((100, 100)) == (0, 255, 0)
+    assert picture.getpixel((30, 199)) == (0, 0, 255)
+    assert picture.getpixel((249, 4)) == (255, 255, 255)
+    assert picture.getpixel((159, 15)) == (255, 255, 0)
+    assert picture.crop((19, 149, 60, 170)).getbbox()  # the text
+    assert not halo.sent(NOTICE)
+
+
+def test_draw_sprite_plain_and_compressed_light_the_same_pixels(halo):
+    lz4 = pytest.importorskip("lz4.frame")
+    pixels = [(x + y) % 2 for y in range(8) for x in range(16)]
+    plain = drawn(halo, bytes([0, 8]) + u16(31, 41) + b"\x00" + struct.pack(">H", len(sprite_bytes(16, 8, pixels)))
+                  + sprite_bytes(16, 8, pixels))
+    assert plain.getpixel((30, 40)) == (0, 0, 0) and plain.getpixel((31, 40)) == (255, 0, 0)
+    squeezed = sprite_bytes(16, 8, pixels, compressed=lz4.compress)
+    again = drawn(halo, bytes([0, 8]) + u16(31, 41) + b"\x00" + struct.pack(">H", len(squeezed)) + squeezed)
+    assert again.tobytes() == plain.tobytes()
+    assert not halo.sent(NOTICE)
+
+
+def test_rows_after_drawing_start_from_a_clear_lens(halo):
+    drawn(halo, bytes([3]) + u16(1, 1, 256, 256) + rgb(0xFF0000) + b"\x01")
+    halo.send(screen((10, 100, 0, "ROW")))
+    time.sleep(0.3)
+    picture = halo.emu.get_framebuffer().convert("RGB")
+    assert (255, 0, 0) not in set(picture.getdata())
+    assert halo.lit()
+
+
+def test_brightness_is_set_and_reported(halo):
+    halo.send(message(DRAW, bytes([9, 50, 10])))
+    assert until(lambda: halo.sent(DISPLAY_STATE))
+    assert halo.sent(DISPLAY_STATE)[0] == bytes([DISPLAY_STATE, 50])
+    assert not halo.lit()  # brightness alone does not light the lens
+
+
+def test_palette_colour_is_assigned(halo):
+    halo.send(message(DRAW, bytes([7, 3, 10, 20, 30])))
+    assert until(lambda: halo.emu._display._palette[3] == (10, 20, 30))
+
+
+def test_a_bad_drawing_is_reported_and_the_program_goes_on(halo):
+    halo.send(message(DRAW, bytes([99])))
+    assert until(lambda: [n for n in halo.sent(NOTICE) if n[1] == 6])
+    halo.send(message(DRAW, bytes([3]) + u16(1, 1, 4)))  # cut short
+    assert until(lambda: len([n for n in halo.sent(NOTICE) if n[1] == 6]) == 2)
+    halo.send(screen((10, 100, 0, "STILL HERE")))
+    assert until(lambda: halo.lit())

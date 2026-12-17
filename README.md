@@ -10,7 +10,7 @@ Unofficial. Not affiliated with or endorsed by Brilliant Labs or Google; product
 
 ## Status
 
-Version 0.11.0. It passes its tests in Brilliant's Halo emulator, and has held conversations with the real Gemini and ElevenLabs services, photos included, through that virtual Halo. **It has not yet run on a real Halo**, so the speaker, echo cancelling, standby and sound wake added in 0.8.0 are tested only in the emulator. The API may change before 1.0.
+Version 0.12.0. It passes its tests in Brilliant's Halo emulator, and has held conversations with the real Gemini and ElevenLabs services, photos included, through that virtual Halo. **It has not yet run on a real Halo**, so the speaker, echo cancelling, standby and sound wake added in 0.8.0 are tested only in the emulator. The API may change before 1.0.
 
 - Replies play from Halo's own speaker when the glasses can cancel their echo, so you can talk over a reply. Otherwise they play on the iPhone, and with its loudspeaker you cannot talk over a reply, because the glasses would hear it too. Headphones avoid this.
 - The glasses can sleep when idle and wake on the button or a voice (`standbyPolicy`, `enterStandby`, `onWake`), and report battery and charging.
@@ -40,7 +40,7 @@ Run [Athena](https://github.com/justintormey/athena) or your own app and [open a
 iOS 17 or newer, Xcode 26 or newer (Swift 6.2).
 
 ```swift
-.package(url: "https://github.com/justintormey/BrilliantKit", from: "0.11.0")
+.package(url: "https://github.com/justintormey/BrilliantKit", from: "0.12.0")
 ```
 
 Then add the products you use to your target:
@@ -78,6 +78,24 @@ glasses.onButtonSingle = { print("pressed") }
 ```
 
 Methods throw `BrilliantError` (with a readable `localizedDescription`), most often `.notReady` before the glasses are ready. `glasses.problem` holds the latest connection problem in words a user can act on.
+
+### Drawing on Halo
+
+Shapes, text, pictures and brightness go through `draw(_:)`, with the SDK's message types for pictures and pages of text. Positions are 1-based, colours `0xRRGGBB`.
+
+```swift
+try await glasses.draw([
+    .clear,
+    .circle(center: LensPoint(x: 128, y: 128), radius: 60, color: 0x4DD2FF),
+    .text("12:30", at: LensPoint(x: 89, y: 120), font: .bold, size: 16),
+])
+let picture = try TxSprite.fromImageBytes(jpeg, maxPixels: 128 * 128, compress: true)
+try await glasses.showSprite(picture, at: LensPoint(x: 65, y: 65))
+
+let pages = TxTextPage(layout: CircularTextLayout(fontSize: 22), text: "A longer note, laid out to fit the round lens.")
+if let page = pages.rasterizeNextPage() { try await glasses.showTextPage(page) }
+try await glasses.setBrightness(50)
+```
 
 ### With Gemini Live
 
@@ -138,6 +156,7 @@ Without glasses (`glasses: nil`, or glasses that are not ready) the conversation
 | `ElevenLabsClient` | BrilliantElevenLabs | Client for ElevenLabs' Agents WebSocket. Used by `ElevenLabsSession`. |
 | `EmulatorTransport` | BrilliantKit | Debug builds only: connects to a virtual Halo instead of Bluetooth. |
 | `LensLayout`, `LensRow` | BrilliantKit | Fit text to Halo's round screen; `glasses.show(_:)` draws the rows. |
+| `LensDrawing`, `TxSprite`, `TxTextPage` | BrilliantKit | Shapes, pictures and pages of text in any font on Halo's lens; `glasses.draw(_:)`, `showSprite`, `showTextPage`. |
 | `GlassesStatusSection`, `GlassesStatusPill` | BrilliantKit | Ready-made SwiftUI for connecting and status. |
 | `HaloSpeaker` | BrilliantKit | Plays replies through Halo's own speaker, paced in real time. The sessions use it for you. |
 | `HaloStandbyPolicy`, `HaloPan` | BrilliantKit | When the glasses sleep and how they wake; where the text sits on the lens. |

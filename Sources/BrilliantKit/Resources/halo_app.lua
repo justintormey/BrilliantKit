@@ -17,19 +17,21 @@
 local data = require('data.min')
 local camera = require('camera.min')
 
-local PROTOCOL = 3
+local PROTOCOL = 4
 
 -- Glasses to phone, SDK codes
 local MIC_DATA, MIC_END = 0x05, 0x06         -- audio.lua
 local TAP, CLICK, BATTERY = 0x09, 0x0b, 0x0c -- tap.lua, RxClick, battery.lua (plus a charging byte)
 -- Glasses to phone, the kit's own
 local READY, NOTICE, SPEAKER_STATS, STANDBY_ENTERED, KEEPALIVE = 0x90, 0x91, 0x92, 0x93, 0x94
-local MIC_GAP, MIC_STARTED = 0x95, 0x96
+local MIC_GAP, MIC_STARTED, DISPLAY_STATE = 0x95, 0x96, 0x97
 -- Phone to glasses: TxCaptureSettings (camera.lua), then the kit's own
 local TAKE_PHOTO = 0x0d
 local SCREEN, BUTTON_SEEN, PAN, MIC, SPEAKER, STANDBY, WAKE = 0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86
+local DRAW = 0x87
 
 local NOTICE_PHOTO_FAILED, NOTICE_MIC_LOST, NOTICE_STOPPED, NOTICE_SPEAKER_FAILED, NOTICE_LENS = 1, 2, 3, 4, 5
+local NOTICE_DRAW = 6
 local COLORS = { [0] = 0xFFFFFF, 0x4DD2FF, 0xFFB000, 0xFF5050, 0x9A9A9A }
 local ROW_HEIGHT = 20
 local LC3_FRAME = 40 -- bytes in one 10 ms LC3 frame at 16 kHz and 32 kbps
@@ -46,6 +48,7 @@ local WAKE_CODE = { timeout = 0, microphone = 1, button = 2 } -- anything else i
 local inbox, outbox = {}, {} -- inbox: {code, payload} from data.lua; outbox: {code, byte} to send
 local rows = {}
 local lens_on = false
+local drawn = false -- the app drew on the lens: the next rows start from a clear lens
 local mic_on = false
 local mic_running = nil -- the running microphone's rate, codec and echo flags
 local mic_lc3, mic_lost, mic_carry = false, 0, ''
@@ -112,6 +115,7 @@ end
 local function blank_lens()
     frame.display.clear(0)
     rows = {}
+    drawn = false
     if lens_on then
         frame.display.power_save(true)
         lens_on = false
@@ -129,6 +133,10 @@ local function draw(new_rows)
         rows = {} -- nothing is known to be on the lens: the next screen draws every row
         return
     end
+    if drawn then
+        frame.display.clear(0)
+        rows, drawn = {}, false
+    end
     frame.display.set_font(1, 16, 1)
     for y in pairs(rows) do
         if not new_rows[y] then
@@ -143,6 +151,86 @@ local function draw(new_rows)
         end
     end
     rows = new_rows
+end
+
+-- An indexed sprite (TxSprite bytes) at x, y; a compressed one goes through frame.compression.
+local function sprite_at(x, y, offset, s)
+    local w, h, compressed, bpp, n = string.unpack('>I2I2BBB', s)
+    local opts = { palette_data = s:sub(8, 7 + n * 3) }
+    local pixels = s:sub(8 + n * 3)
+    if compressed > 0 then
+        frame.compression.process_function(function(plain)
+            frame.display.bitmap(x, y, w, 1 << bpp, offset, plain, opts)
+        end)
+        frame.compression.decompress(pixels, (w * h * bpp + 7) // 8)
+    else
+        frame.display.bitmap(x, y, w, 1 << bpp, offset, pixels, opts)
+    end
+end
+
+-- The app's own drawing: [op][arguments], repeated. Numbers are big-endian,
+-- colours 0xRRGGBB in 3 bytes, positions 1-based as in frame.display.
+--  0 clear | 1 pixel x y c | 2 line x0 y0 x1 y1 c | 3 rect x y w h c filled
+--  4 circle x y r c filled | 5 polygon n, n times x y, c | 6 text x y c font size scale len text
+--  7 palette index r g b | 8 sprite x y offset len TxSprite | 9 brightness 0-100
+--  10 report: DISPLAY_STATE [brightness]
+local function paint(payload)
+    local d, at, awake = frame.display, 1, nil
+    local function lens()
+        if awake == nil then
+            awake = wake_lens()
+            if awake then drawn = true end
+        end
+        return awake
+    end
+    local function take(format)
+        local values = table.pack(string.unpack(format, payload, at))
+        at = values[values.n]
+        return table.unpack(values, 1, values.n - 1)
+    end
+    while at <= #payload do
+        local op = payload:byte(at)
+        at = at + 1
+        if op == 0 then
+            if lens() then d.clear(0) end
+        elseif op == 1 then
+            local x, y, c = take('>I2I2I3')
+            if lens() then d.set_pixel(x, y, c) end
+        elseif op == 2 then
+            local x0, y0, x1, y1, c = take('>I2I2I2I2I3')
+            if lens() then d.line(x0, y0, x1, y1, c) end
+        elseif op == 3 then
+            local x, y, w, h, c, filled = take('>I2I2I2I2I3B')
+            if lens() then d.rect(x, y, w, h, c, filled == 1) end
+        elseif op == 4 then
+            local x, y, r, c, filled = take('>I2I2I2I3B')
+            if lens() then d.circle(x, y, r, c, filled == 1) end
+        elseif op == 5 then
+            local points = {}
+            for i = 1, 2 * take('B') do points[i] = take('>I2') end
+            local c = take('>I3')
+            if lens() then d.polygon(points, c) end
+        elseif op == 6 then
+            local x, y, c, font, size, scale, text = take('>I2I2I3BBBs2')
+            if lens() then
+                d.set_font(font, size, scale)
+                d.text(text, x, y, c)
+            end
+        elseif op == 7 then
+            local index, r, g, b = take('BBBB')
+            d.assign_color(index, r, g, b)
+        elseif op == 8 then
+            local x, y, offset, s = take('>I2I2Bs2')
+            if lens() then sprite_at(x, y, offset, s) end
+        elseif op == 9 then
+            local value = take('B')
+            if d.brightness then d.brightness(math.min(100, value)) end
+        elseif op == 10 then
+            send(string.char(DISPLAY_STATE, d.brightness and d.brightness() or 0), 1)
+        else
+            error('unknown drawing ' .. op)
+        end
+    end
 end
 
 -- [x][y][color][length][text], repeated
@@ -519,6 +607,10 @@ local function handle(kind, payload)
     if kind == SCREEN then
         message_until = nil
         draw(parse_rows(payload))
+    elseif kind == DRAW then
+        message_until = nil
+        local ok, err = try(paint, payload)
+        if not ok then notice(NOTICE_DRAW, err) end
     elseif kind == MIC then
         wake_mic_until = nil -- the phone has taken over a microphone started on waking
         if payload:byte(1) == 1 then
