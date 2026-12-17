@@ -46,6 +46,7 @@ import struct
 import sys
 import tempfile
 import threading
+import time
 
 from halo_ext import ExtHaloEmulator as HaloEmulator
 from PIL import Image, ImageDraw
@@ -147,6 +148,19 @@ class Glasses:
             self.client.shutdown(socket.SHUT_RDWR)
         if "events" in command:
             return {"events": list(self.emu.events)}
+        if "ancs_available" in command:
+            self.emu.set_ancs_available(bool(command["ancs_available"]))
+        if "ancs_app_name" in command:
+            self.emu.set_ancs_app_name(*command["ancs_app_name"])
+        if "ancs" in command:
+            return {"uid": self.emu.inject_ancs_notification(**command["ancs"])}
+        if "ancs_actions" in command:
+            return {"actions": [list(a) for a in self.emu.get_ancs_actions()]}
+        if "sounds" in command:
+            return {"played": [list(p) for p in self.emu._sound.played]}
+        if "clock" in command:
+            clock = self.emu._time
+            return {"utc": clock._utc_base + time.monotonic(), "zone": clock._format_zone()}
         if "speaker_reset" in command:
             self.emu._speaker.reset_capture()
         if "speaker" in command:

@@ -918,6 +918,26 @@ final class GlassesManagerTests: XCTestCase {
         XCTAssertEqual(fake.count(of: 0x85), 0, "an app that never set a policy sends none")
     }
 
+    /// The clock is set each time the program starts, and notifications that were on come back on.
+    func testClockAndNotificationsAfterEachStart() async throws {
+        let manager = await sleepy()
+        await until { self.fake.count(of: 0x8C) == 1 }
+        let clock = try XCTUnwrap(fake.payloads(of: 0x8C).first)
+        XCTAssertEqual(clock.count, 9)
+        XCTAssertEqual(clock[0], 1)
+        let seconds = Int(clock[1]) << 24 | Int(clock[2]) << 16 | Int(clock[3]) << 8 | Int(clock[4])
+        XCTAssertLessThan(abs(Double(seconds) - Date().timeIntervalSince1970), 2)
+
+        try await manager.setNotifications(true)
+        await until { self.fake.payloads(of: 0x8A) == [[1]] }
+        manager.setsClockOnConnect = false
+        fake.drop()
+        await until { manager.connectionState == .ready }
+        await until { self.fake.payloads(of: 0x8A) == [[1], [1]] }
+        XCTAssertEqual(fake.count(of: 0x8C), 1)
+        XCTAssertTrue(manager.notificationsEnabled)
+    }
+
     func testPolicyMessages() async {
         let manager = await sleepy()
         manager.standbyPolicy = HaloStandbyPolicy()
@@ -935,7 +955,7 @@ final class GlassesManagerTests: XCTestCase {
         fake.drop()
         await until { manager.connectionState == .ready }
         await until { self.fake.count(of: 0x85) == 4 }
-        XCTAssertEqual(fake.messages.last, Data([0x01, 0x85, 0x00, 0x05, 0x03, 0x10, 0x01, 0x03, 0x1E]))
+        XCTAssertEqual(fake.payloads(of: 0x85).last, [0x03, 0x10, 0x01, 0x03, 0x1E])
 
         // Clamped to 5-255 s; no echo cancelling means a PCM wake microphone.
         fake.drop()

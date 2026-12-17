@@ -42,6 +42,13 @@ public enum KitCommand: UInt8, Sendable, CaseIterable {
     case sensors = 0x88
     /// Halo: `[1][control][value Int32 BE]` sets a picture control; `[2]` asks for `cameraStats`.
     case cameraControl = 0x89
+    /// Halo: `[0]` off, `[1]` on, `[2][uid u32]` text, `[3][uid u32][0 positive, 1 negative]`
+    /// performs an action, `[4][app identifier]` the app's name. Answers are `notification` reports.
+    case notifications = 0x8A
+    /// Halo: `[volume 0-100][duration ms u16][seed u32][preset name]` plays a sound effect.
+    case soundEffect = 0x8B
+    /// Halo: `[1][UTC seconds u32][ms u16][zone minutes i16]` sets the clock; `[2]` asks for `systemInfo`.
+    case system = 0x8C
 }
 
 /// Messages from the kit's glasses program. Codes from the SDK's Lua libraries
@@ -88,8 +95,13 @@ public enum KitReport: UInt8, Sendable, CaseIterable {
     case displayState = 0x97
     /// 9 × Int32 BE: the last frame's RGB average, minimum and maximum.
     case cameraStats = 0x98
+    /// iPhone notifications, by the second byte: 0 availability, 1 an event, 2 a piece of a
+    /// notification's text (field 255 ends it), 3 an app's name, 4 an action's result.
+    case notification = 0x99
+    /// `[battery mV u16][level][charging][memory total][free][largest][lua]`, u32 each.
+    case systemInfo = 0x9A
 }
 
 /// The kit program's protocol version, sent in `KitReport.ready`. A program that
 /// reports less is replaced.
-let kitProtocolVersion: UInt8 = 5
+let kitProtocolVersion: UInt8 = 6

@@ -18,7 +18,7 @@ local data = require('data.min')
 local camera = require('camera.min')
 local imu = require('imu.min')
 
-local PROTOCOL = 5
+local PROTOCOL = 6
 
 -- Glasses to phone, SDK codes
 local MIC_DATA, MIC_END = 0x05, 0x06         -- audio.lua
@@ -27,15 +27,24 @@ local IMU = 0x0a                             -- imu.lua
 -- Glasses to phone, the kit's own
 local READY, NOTICE, SPEAKER_STATS, STANDBY_ENTERED, KEEPALIVE = 0x90, 0x91, 0x92, 0x93, 0x94
 local MIC_GAP, MIC_STARTED, DISPLAY_STATE, CAMERA_STATS = 0x95, 0x96, 0x97, 0x98
+local ANCS, SYSTEM_INFO = 0x99, 0x9a
 -- Phone to glasses: TxCaptureSettings (camera.lua), then the kit's own
 local TAKE_PHOTO = 0x0d
 -- Phone to glasses: the SDK examples' exposure codes, for firmware with frame.camera.auto (camera.lua)
 local MANUAL_EXPOSURE, AUTO_EXPOSURE, AUTO_EXPOSURE_STEP, METERING = 0x0c, 0x0e, 0x0f, 0x12
 local SCREEN, BUTTON_SEEN, PAN, MIC, SPEAKER, STANDBY, WAKE = 0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86
 local DRAW, SENSE, CAMERA_CONTROL = 0x87, 0x88, 0x89
+local NOTIFICATIONS, SOUND, SYSTEM = 0x8a, 0x8b, 0x8c
+local SOUND_EFFECT = 0x20 -- the SDK example's TxSoundEffect: [seed uint32][preset name]
 
 local NOTICE_PHOTO_FAILED, NOTICE_MIC_LOST, NOTICE_STOPPED, NOTICE_SPEAKER_FAILED, NOTICE_LENS = 1, 2, 3, 4, 5
-local NOTICE_DRAW, NOTICE_CAMERA = 6, 7
+local NOTICE_DRAW, NOTICE_CAMERA, NOTICE_NOTIFICATIONS, NOTICE_SOUND, NOTICE_SYSTEM = 6, 7, 8, 9, 10
+-- ANCS: event and attribute numbers on the wire, and what a text request asks the phone for
+local ANCS_EVENTS = { added = 0, modified = 1, removed = 2 }
+local ANCS_FIELDS = { 'app_identifier', 'title', 'subtitle', 'message', 'date',
+                      'positive_action_label', 'negative_action_label' }
+local ANCS_REQUEST = { app_identifier = true, title = 64, subtitle = 64, message = 256, date = true,
+                       positive_action_label = true, negative_action_label = true }
 -- CAMERA_CONTROL's control numbers, by their frame.camera.mpix.cid names
 local CAMERA_CIDS = { [0] = 'BLACK_LEVEL', 'GAMMA_LEVEL', 'RED_BALANCE', 'BLUE_BALANCE', 'JPEG_QUALITY' }
 local COLORS = { [0] = 0xFFFFFF, 0x4DD2FF, 0xFFB000, 0xFF5050, 0x9A9A9A }
@@ -52,6 +61,9 @@ local ARM_SETTLE, DISARM_SETTLE, EARLY_AAD = 0.25, 0.35, 1.0
 local WAKE_CODE = { timeout = 0, microphone = 1, button = 2 } -- anything else is 4; 'imu' is a heartbeat
 
 local inbox, outbox = {}, {} -- inbox: {code, payload} from data.lua; outbox: {code, byte} to send
+local reports = {} -- whole packets from callbacks, sent by step()
+local notifications_on, speaker_paused = false, false
+local clock_shift = 0 -- what setting the clock added to frame.time.utc(), so now() never jumps
 local rows = {}
 local lens_on = false
 local drawn = false -- the app drew on the lens: the next rows start from a clear lens
@@ -80,7 +92,7 @@ local function try(f, ...)
     return ok, result
 end
 
-local function now() return frame.time.utc() end
+local function now() return frame.time.utc() - clock_shift end
 
 -- Sends one packet, waiting out a busy radio for up to `patience` seconds.
 local function send(data, patience)
@@ -411,7 +423,7 @@ local take_messages, forget_partials -- defined below; standby uses them
 
 -- For Hush and talking over a reply: stop() empties the firmware's 8 KB ring.
 local function flush_speaker()
-    if speaker_on then
+    if speaker_on and not speaker_paused then
         try(frame.speaker.stop)
         local ok, err = try(frame.speaker.start, speaker_cfg)
         if not ok then
@@ -644,6 +656,143 @@ local function exposure(kind, payload)
     end
 end
 
+-- iPhone notifications (ANCS) ---------------------------------------------
+
+-- ANCS reports, by their second byte:
+--   [0][available 0/1]
+--   [1][event][uid u32][category][count][flags][dropped]; flags: bit0 silent,
+--      bit1 important, bit2 there before, bit3 positive action, bit4 negative action
+--   [2][uid u32][field][piece of text], as many as needed, then [2][uid u32][255][error];
+--      fields 1 app identifier, 2 title, 3 subtitle, 4 message, 5 date, 6 and 7 the action labels
+--   [3][error s1][app identifier s1][display name s1]
+--   [4][uid u32][0 positive, 1 negative][error s1]
+local function report(packet) reports[#reports + 1] = packet end
+
+local function forget_ancs()
+    local ancs = frame.ancs
+    if not ancs then return end
+    ancs.notification_callback(nil)
+    ancs.attributes_callback(nil)
+    ancs.app_attributes_callback(nil)
+    ancs.action_callback(nil)
+    ancs.availability_callback(nil)
+end
+
+local function ancs_on()
+    local ancs = frame.ancs
+    if not ancs then error('this firmware has no notifications', 0) end
+    notifications_on = true
+    ancs.availability_callback(function(available) report(string.char(ANCS, 0, available and 1 or 0)) end)
+    ancs.attributes_callback(function(r)
+        local room = chunk_size() - 7
+        for id, name in ipairs(ANCS_FIELDS) do
+            local text = r[name]
+            if text ~= nil then
+                text = tostring(text)
+                for i = 1, #text, room do
+                    report(string.pack('>BBI4B', ANCS, 2, r.uid, id) .. text:sub(i, i + room - 1))
+                end
+            end
+        end
+        report(string.pack('>BBI4B', ANCS, 2, r.uid, 255) .. tostring(r.error or ''))
+    end)
+    ancs.app_attributes_callback(function(r)
+        report(string.pack('>BBs1s1s1', ANCS, 3, tostring(r.error or ''), r.app_identifier or '',
+                           (r.display_name or ''):sub(1, 255)))
+    end)
+    ancs.action_callback(function(r)
+        report(string.pack('>BBI4Bs1', ANCS, 4, r.uid, r.action == 'negative' and 1 or 0, tostring(r.error or '')))
+    end)
+    -- Last: subscribing replays what the phone already holds.
+    ancs.notification_callback(function(n)
+        local flags = (n.silent and 1 or 0) | (n.important and 2 or 0) | (n.pre_existing and 4 or 0)
+                      | (n.positive_action and 8 or 0) | (n.negative_action and 16 or 0)
+        report(string.pack('>BBBI4BBBB', ANCS, 1, ANCS_EVENTS[n.event] or 0, n.uid, n.category_id & 0xff,
+                           math.min(255, n.category_count or 1), flags, math.min(255, n.dropped or 0)))
+    end)
+end
+
+-- NOTIFICATIONS: [0] off, [1] on, [2][uid u32] its text, [3][uid u32][0 positive, 1 negative]
+-- performs an action, [4][app identifier] the app's name. Answers come as ANCS reports.
+local function notifications(payload)
+    local op = payload:byte(1)
+    if op == 0 then
+        notifications_on = false
+        forget_ancs()
+        return
+    elseif op == 1 then
+        return ancs_on()
+    end
+    local ancs = frame.ancs
+    if not ancs or not notifications_on then error('notifications are off', 0) end
+    local ok, why
+    if op == 2 then
+        ok, why = ancs.get_notification_attributes((string.unpack('>I4', payload, 2)), ANCS_REQUEST)
+    elseif op == 3 then
+        ok, why = ancs.perform_action((string.unpack('>I4', payload, 2)),
+                                      payload:byte(6) == 1 and 'negative' or 'positive')
+    elseif op == 4 then
+        ok, why = ancs.get_app_attributes(payload:sub(2))
+    else
+        error('unknown notifications op ' .. tostring(op), 0)
+    end
+    if not ok then error(tostring(why), 0) end
+end
+
+-- Sound effects and the system ---------------------------------------------
+
+-- The firmware's sfxr presets. A speaker stream pauses for one and starts again after it.
+local function play_sound(name, seed, volume, duration_ms)
+    if not frame.sound then error('this firmware has no sound effects', 0) end
+    if frame.sound.is_playing() then frame.sound.stop() end
+    if speaker_on and not speaker_paused then
+        try(frame.speaker.stop)
+        speaker_paused = true
+    end
+    local opts = { seed = seed, volume = volume, duration_ms = duration_ms }
+    local ok, why
+    for _ = 1, 10 do -- the speaker can take a moment to be free
+        ok, why = frame.sound.play_async(name, opts)
+        if ok or not tostring(why):find('busy') then break end
+        frame.sleep(0.05)
+    end
+    if not ok then error(tostring(why or 'sound failed'), 0) end
+end
+
+local function resume_speaker()
+    speaker_paused = false
+    if not speaker_on then return end
+    local ok, err = try(frame.speaker.start, speaker_cfg)
+    if not ok then
+        speaker_on = false
+        notice(NOTICE_SPEAKER_FAILED, err)
+    end
+end
+
+-- SYSTEM: [1][utc seconds u32][milliseconds u16][zone minutes i16] sets the clock;
+-- [2] sends SYSTEM_INFO [battery mV u16][level][charging][total u32][free u32][largest u32][lua u32].
+local function system(payload)
+    local op = payload:byte(1)
+    if op == 1 then
+        local secs, ms, zone = string.unpack('>I4I2i2', payload, 2)
+        local t = secs + ms / 1000
+        local before = frame.time.utc()
+        frame.time.utc(t)
+        clock_shift = clock_shift + (t - before)
+        local m = math.abs(zone)
+        frame.time.zone(string.format('%s%02d:%02d', zone < 0 and '-' or '+', m // 60, m % 60))
+    elseif op == 2 then
+        local mem = frame.memory and frame.memory() or {}
+        local ok, level = try(frame.battery_level)
+        level = (ok and type(level) == 'number') and math.max(0, math.min(100, math.floor(level))) or 0
+        local mv = frame.battery_voltage and frame.battery_voltage() or 0
+        send(string.pack('>BI2BBI4I4I4I4', SYSTEM_INFO, math.floor(mv + 0.5), level, charging() and 1 or 0,
+                         mem.total or 0, mem.free or 0, mem.largest or 0, mem.lua or 0), 1)
+    else
+        error('unknown system op ' .. tostring(op), 0)
+    end
+end
+
 local function handle(kind, payload)
     if kind == SCREEN then
         message_until = nil
@@ -672,6 +821,22 @@ local function handle(kind, payload)
     elseif kind == MANUAL_EXPOSURE or kind == AUTO_EXPOSURE or kind == AUTO_EXPOSURE_STEP or kind == METERING then
         local ok, err = try(exposure, kind, payload)
         if not ok then notice(NOTICE_CAMERA, err) end
+    elseif kind == NOTIFICATIONS then
+        local ok, err = try(notifications, payload)
+        if not ok then notice(NOTICE_NOTIFICATIONS, err) end
+    elseif kind == SOUND then
+        -- [volume 0-100][duration ms u16][seed u32][preset name]
+        local ok, err = try(function()
+            local volume, duration, seed = string.unpack('>BI2I4', payload)
+            play_sound(payload:sub(8), seed, volume, duration)
+        end)
+        if not ok then notice(NOTICE_SOUND, err) end
+    elseif kind == SOUND_EFFECT then
+        local ok, err = try(function() play_sound(payload:sub(5), (string.unpack('>I4', payload))) end)
+        if not ok then notice(NOTICE_SOUND, err) end
+    elseif kind == SYSTEM then
+        local ok, err = try(system, payload)
+        if not ok then notice(NOTICE_SYSTEM, err) end
     elseif kind == BUTTON_SEEN then
         press_deadline = nil
     elseif kind == SPEAKER then
@@ -730,7 +895,7 @@ local function phone_gone()
     stop_speaker()
     take_messages()
     forget_partials()
-    inbox, outbox, press_deadline = {}, {}, nil
+    inbox, outbox, reports, press_deadline = {}, {}, {}, nil
     imu_every = 0
     if was_busy or next(rows) then local_message('PHONE LOST', 'WAITING') end
 end
@@ -756,6 +921,11 @@ local function step()
             local_message('NO PHONE', 'CONNECTED')
         end
     end
+
+    while #reports > 0 do
+        if not (linked and send(table.remove(reports, 1), 1)) then reports = {} end
+    end
+    if speaker_paused and not frame.sound.is_playing() then resume_speaker() end
 
     if press_deadline and now() > press_deadline then
         press_deadline = nil
@@ -814,6 +984,7 @@ local function forget_callbacks()
     frame.button.double(nil)
     frame.button.long(nil)
     pcall(frame.imu.tap_callback, nil)
+    pcall(forget_ancs)
 end
 
 local function run()

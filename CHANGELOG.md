@@ -2,6 +2,19 @@
 
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [0.15.0] - 2026-12-17
+
+iPhone notifications, sound effects, the clock and system readings on Halo. Kit protocol 6: the glasses program is uploaded again on first connect.
+
+- **iPhone notifications (ANCS):** `setNotifications(_:)`, `onNotification` (`GlassesNotification`), `onNotificationsAvailable`, `notificationText(_:)` (`NotificationText`), `perform(_:on:)` (`NotificationAction`) and `appName(for:)`. The glasses program forwards `frame.ancs`; notifications that were on come back on after a reconnect.
+- **Sound effects:** `playSound(_:volume:duration:seed:)` with the firmware's presets (`SoundEffect`). A speaker stream pauses for the effect and starts again after it. The program also plays the SDK example's `TxSoundEffect` on code 0x20.
+- **Clock:** `setClock(to:timeZone:)`, and `setsClockOnConnect` (on by default) sets `frame.time.utc` and `frame.time.zone` each time the program starts. The program's own timers are not disturbed by the jump.
+- **System readings:** `systemInfo()` (`GlassesSystemInfo`): battery voltage, level, charging, and memory total, free, largest block and Lua use.
+- **LZ4:** `BrilliantBle.sendCompressedData`, as the SDK's compress_decompress example sends `lz4.frame.compress` output.
+- `LensRow` has a public initializer, so apps can lay out their own rows for `show(_:)`.
+- New codes: commands 0x8A `notifications`, 0x8B `soundEffect`, 0x8C `system`; reports 0x99 `notification`, 0x9A `systemInfo`; notices 8 to 10. All in docs/protocol.md.
+- Tests: the glasses program against the emulator's ANCS, every sound preset, the clock and the system readings (pytest); the same through `BrilliantManager` on the virtual Halo; the SDK's compress_decompress example on the virtual Halo. Notifications on real glasses with an iPhone are still to try.
+
 ## [0.14.0] - 2026-12-17
 
 Firmware updates, as brilliant_sdk does them. Nothing that worked before changes.

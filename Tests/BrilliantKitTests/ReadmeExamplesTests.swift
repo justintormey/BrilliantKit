@@ -45,6 +45,22 @@ private func drawingOnHalo(_ glasses: BrilliantManager, jpeg: Data) async throws
 }
 
 @MainActor
+private func notificationsOnHalo(_ glasses: BrilliantManager) async throws {
+    glasses.onNotification = { note in
+        guard note.event == .added else { return }
+        Task {
+            let text = try await glasses.notificationText(note.uid)
+            try await glasses.show([LensRow(x: 40, y: 100, text: text.title ?? ""),
+                                    LensRow(x: 40, y: 124, text: text.message ?? "")])
+            try await glasses.playSound(.blip, volume: 40, duration: .milliseconds(200))
+        }
+    }
+    try await glasses.setNotifications(true)   // iOS asks the user the first time
+    let info = try await glasses.systemInfo()  // battery volts, memory free
+    _ = info
+}
+
+@MainActor
 private func firmwareUpdate(_ glasses: BrilliantManager, signedImageURL: URL) async throws {
     let image = try Data(contentsOf: signedImageURL)   // zephyr.signed.bin
     try await glasses.ble.otaFlashFirmware(image, progress: { sent, total in print(sent * 100 / total, "%") }, confirm: false)

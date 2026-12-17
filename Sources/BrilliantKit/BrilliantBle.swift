@@ -339,6 +339,15 @@ public final class BrilliantBle {
         }
     }
 
+    /// LZ4-compresses `data` into one frame (`LZ4.compressFrame`) and sends it with
+    /// `sendData`, as the SDK's compress_decompress example sends `lz4.frame.compress`
+    /// output. The glasses program unpacks it with `frame.compression.decompress`.
+    @discardableResult
+    public func sendCompressedData(_ data: Data, awaitData: Bool = false,
+                                   timeout: Duration = .seconds(5)) async throws -> Data? {
+        try await sendData(LZ4.compressFrame(data), awaitData: awaitData, timeout: timeout)
+    }
+
     /// Sends raw data after a 0x01 marker, at most `maxDataPayload()` bytes. With
     /// `awaitData`, returns the next data notification (without its marker).
     @discardableResult

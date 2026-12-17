@@ -38,7 +38,7 @@ As brilliant_sdk:
 `Tests/BrilliantKitTests/SDKGoldenTests.swift` checks these byte for byte against
 writes recorded from the SDK's own Python code (`Tools/sdk-golden/make_fixtures.py`).
 
-## Message codes (kit protocol 5)
+## Message codes (kit protocol 6)
 
 Codes the SDK uses keep the SDK's meaning. BrilliantKit's own messages use
 `0x80`-`0x8F` (phone to glasses) and `0x90`-`0x9F` (glasses to phone), which the
@@ -55,6 +55,7 @@ SDK does not use.
 | `0x0F` | `autoExposureStep` | empty; the glasses answer `autoExposureResult` | `camera.lua`, example code |
 | `0x12` | `metering` | empty; the glasses answer `metering` | `camera.lua`, example code |
 | `0x20` | `hudBitmap` | sprite (Frame) | example code |
+| `0x20` | (Halo) `TxSoundEffect` | `[seed UInt32][preset name]` | `sound_effects.py` example |
 | `0x80` | `lensRows` | `LensLayout.payload` | kit |
 | `0x81` | `buttonSeen` | empty | kit |
 | `0x82` | `displayPan` | `[x, y]` | kit |
@@ -65,6 +66,9 @@ SDK does not use.
 | `0x87` | `draw` | `[op][arguments]` repeated (`LensDrawing`, below) | kit |
 | `0x88` | `sensors` | `[IMU interval in 10 ms]`, 0 stops | kit |
 | `0x89` | `cameraControl` | `[1, control, value Int32]` or `[2]` (stats) | kit |
+| `0x8A` | `notifications` | `[0]` off, `[1]` on, `[2, uid UInt32]` text, `[3, uid UInt32, 0 positive / 1 negative]` action, `[4, app identifier…]` app name | kit |
+| `0x8B` | `soundEffect` | `[volume, duration ms UInt16, seed UInt32, preset name…]` | kit |
+| `0x8C` | `system` | `[1, UTC seconds UInt32, ms UInt16, zone minutes Int16]` sets the clock; `[2]` asks for `systemInfo` | kit |
 
 ### Glasses to phone (`KitReport`)
 
@@ -81,7 +85,7 @@ SDK does not use.
 | `0x0C` | `battery` | `[level, charging]` | `battery.lua` |
 | `0x11` | `autoExposureResult` | 16 × little-endian `Float32` | `camera.lua` (`RxAutoExpResult`) |
 | `0x12` | `metering` | `[spot r, g, b, matrix r, g, b]` | `camera.lua` (`RxMeteringData`) |
-| `0x90` | `ready` | `[5, capabilities, firmware…]` | kit |
+| `0x90` | `ready` | `[6, capabilities, firmware…]` | kit |
 | `0x91` | `notice` | `[kind, text…]` | kit |
 | `0x92` | `speakerStats` | 5 × big-endian `UInt32` | kit |
 | `0x93` | `standbyEntered` | `[reason]` | kit |
@@ -90,8 +94,10 @@ SDK does not use.
 | `0x96` | `micStarted` | `[codec, rate/1000]` | kit |
 | `0x97` | `displayState` | `[brightness 0-100]` | kit |
 | `0x98` | `cameraStats` | 9 × big-endian `Int32`: RGB average, minimum, maximum | kit |
+| `0x99` | `notification` | `[kind, …]`, below | kit |
+| `0x9A` | `systemInfo` | `[battery mV UInt16, level, charging, memory total, free, largest, Lua]`, `UInt32` each | kit |
 
-A program that answers `ready` with a protocol below 5 (or sends the old `0x0A`
+A program that answers `ready` with a protocol below 6 (or sends the old `0x0A`
 ready, with protocol 1 or 2 where an IMU reading has its pad byte 0) is stale,
 and the manager uploads `halo_app.lua` again.
 
@@ -99,12 +105,33 @@ and the manager uploads `halo_app.lua` again.
 4 display pan, 5 charging report, 6 exposure control (`frame.camera.auto`, which
 Halo's firmware does not have yet), 7 picture controls (`frame.camera.mpix`).
 `notice` kinds: 1 photo failed, 2 microphone lost, 3 program stopped, 4 speaker
-failed, 5 lens did not wake, 6 drawing failed, 7 camera control failed.
+failed, 5 lens did not wake, 6 drawing failed, 7 camera control failed,
+8 notifications request refused (off, `busy`, `unavailable`, `not_subscribed`),
+9 sound effect did not play, 10 system call failed.
 
 The exposure codes are the SDK examples' (`exposure_wb_frame_app.lua`): the kit
 program hands them to the SDK's `camera.lua`. Picture controls are
 `frame.camera.mpix.cid` 0 `BLACK_LEVEL`, 1 `GAMMA_LEVEL`, 2 `RED_BALANCE`,
 3 `BLUE_BALANCE`, 4 `JPEG_QUALITY` (`CameraControl`).
+
+### iPhone notifications (`notification`, 0x99)
+
+The kit program forwards `frame.ancs` once `notifications` `[1]` turns it on. All
+numbers big-endian; `s1` is a string after its length byte.
+
+| Kind | Payload after `[0x99, kind]` |
+|---|---|
+| 0 | `[available]` |
+| 1 | `[event 0 added / 1 modified / 2 removed, uid UInt32, category, count, flags, dropped]`; flags: bit 0 silent, 1 important, 2 there before, 3 positive action, 4 negative action |
+| 2 | `[uid UInt32, field, piece of text…]`, as many as needed, then field 255 with the phone's error (empty when fine). Fields: 1 app identifier, 2 title, 3 subtitle, 4 message, 5 date, 6 positive action label, 7 negative action label |
+| 3 | `[error s1, app identifier s1, display name s1]` |
+| 4 | `[uid UInt32, 0 positive / 1 negative, error s1]` |
+
+The phone allows one request at a time. Halo asks for the title and subtitle up
+to 64 bytes and the message up to 256.
+
+The clock: the program keeps its own timers on the clock it started with, so
+setting `frame.time.utc` does not fire them.
 
 ### Drawing (`draw`, 0x87)
 
@@ -150,6 +177,11 @@ Every public BrilliantKit type. "Kit" means brilliant_sdk has no counterpart.
 | `send_break_signal()`, `send_reset_signal()`, `send_remove_signal()` | `sendBreakSignal()`, `sendResetSignal()`, `sendRemoveSignal()`; codes in `BrilliantSignal` |
 | `upload_file(local, frame_file)`, `upload_file_from_string(content, frame_file)` | `uploadFile(_:framePath:)`, `uploadFileFromString(_:framePath:)` |
 | `drain_print_channel()` | `drainPrintChannel(quiet:maxTotal:)` |
+| `frame.ancs.*` (Lua) | `setNotifications(_:)`, `onNotification`, `onNotificationsAvailable`, `notificationText(_:)`, `perform(_:on:)`, `appName(for:)` |
+| `TxSoundEffect` (example), `frame.sound.play_async` | `TxSoundEffect`, `playSound(_:volume:duration:seed:)`, `SoundEffect` |
+| `frame.time.utc`, `frame.time.zone` | `setClock(to:timeZone:)`, `setsClockOnConnect` |
+| `frame.battery_voltage`, `frame.memory` | `systemInfo()` (`GlassesSystemInfo`) |
+| `send_data(lz4.frame.compress(data))` | `sendCompressedData(_:awaitData:timeout:)` |
 | `ota_flash_firmware(firmware, progress_handler=, confirm=, reboot=, chunk_size=)`, `ota_confirm()` | `otaFlashFirmware(_:progress:confirm:reboot:chunkSize:)`, `otaConfirm()`; kit: `otaImageState()` |
 | `_smp`: `SmpClient`, `cbor_encode`, `cbor_decode`, `OtaError` | `SMPClient`, `CBOR` (`encoded()`, `CBOR.decode(_:)`), `SMP`, `OTAError` |
 | Flutter `BrilliantDfuDevice.updateFirmware` (Frame) | `FrameDFU.update(_:over:progress:)`, `FrameDFU.Package`, `BluetoothDFUChannel`, `FrameDFUChannel` (untested on a real Frame) |

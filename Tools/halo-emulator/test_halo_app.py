@@ -27,6 +27,8 @@ TAKE_PHOTO = 0x0D
 MANUAL_EXPOSURE, AUTO_EXPOSURE, AUTO_EXPOSURE_STEP = 0x0C, 0x0E, 0x0F
 SCREEN, BUTTON_SEEN, PAN, MIC, SPEAKER, STANDBY, WAKE = 0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86
 DRAW, SENSE, CAMERA_CONTROL = 0x87, 0x88, 0x89
+NOTIFICATIONS, SOUND, SYSTEM, SOUND_EFFECT = 0x8A, 0x8B, 0x8C, 0x20
+ANCS, SYSTEM_INFO = 0x99, 0x9A
 # TxCaptureSettings(resolution=640, quality_index=2).pack()
 PHOTO = bytes([2, 0x01, 0x40, 0x00, 0x8C, 0])
 
@@ -124,7 +126,7 @@ def halo(tmp_path):
 
 def test_ready_message_and_battery(halo):
     ready = halo.sent(READY)[0]
-    assert ready[1] == 5
+    assert ready[1] == 6
     assert ready[2] & 128  # the emulator has picture controls
     assert not ready[2] & 64  # but no exposure control
     assert ready[2] & 0b10  # the emulator has an echo canceller
@@ -1184,3 +1186,114 @@ def test_raw_capture_sends_the_jpeg_without_its_header(halo):
     assert until(lambda: halo.sent(PHOTO_END), seconds=6)
     data = b"".join(p[1:] for p in halo.sent(PHOTO_DATA))
     assert data and not data.startswith(b"\xff\xd8")
+
+
+def ancs(halo, kind):
+    return [p for p in halo.sent(ANCS) if p[1] == kind]
+
+
+def test_notifications_reach_the_phone_with_their_text_and_actions(halo):
+    emu = halo.emu
+    emu.set_ancs_available(True)
+    before = emu.inject_ancs_notification("Old", "there before", category="email")
+    halo.send(message(NOTIFICATIONS, b"\x01"))
+    assert until(lambda: ancs(halo, 0) and ancs(halo, 1))
+    assert ancs(halo, 0)[0] == bytes([ANCS, 0, 1])
+    old = ancs(halo, 1)[0]
+    assert struct.unpack(">BBBIBBBB", old)[2:5] == (0, before, 6) and old[9] & 4  # added, email, there before
+
+    long = "word " * 60  # 300 bytes: the phone sends 256, in more than one packet
+    uid = emu.inject_ancs_notification("Ana", long, subtitle="Re: lunch", app_identifier="com.apple.MobileSMS",
+                                       category="social", positive_action_label="Reply",
+                                       negative_action_label="Clear")
+    assert until(lambda: len(ancs(halo, 1)) == 2)
+    event = ancs(halo, 1)[1]
+    assert struct.unpack(">I", event[3:7])[0] == uid and event[7] == 4 and event[9] == 8 | 16
+
+    halo.send(message(NOTIFICATIONS, b"\x02" + struct.pack(">I", uid)))
+    assert until(lambda: [p for p in ancs(halo, 2) if p[6] == 255])
+    fields = {}
+    for p in ancs(halo, 2):
+        assert struct.unpack(">I", p[2:6])[0] == uid
+        fields[p[6]] = fields.get(p[6], b"") + p[7:]
+    # 1 app identifier, 2 title, 3 subtitle, 4 message, 5 date, 6 and 7 the action labels
+    assert fields[1] == b"com.apple.MobileSMS" and fields[2] == b"Ana" and fields[3] == b"Re: lunch"
+    assert fields[4] == long.encode()[:256] and fields[255] == b""
+    assert fields[6] == b"Reply" and fields[7] == b"Clear"
+
+    emu.set_ancs_app_name("com.apple.MobileSMS", "Messages")
+    halo.send(message(NOTIFICATIONS, b"\x04com.apple.MobileSMS"))
+    assert until(lambda: ancs(halo, 3))
+    assert ancs(halo, 3)[0] == bytes([ANCS, 3, 0, 19]) + b"com.apple.MobileSMS" + bytes([8]) + b"Messages"
+
+    halo.send(message(NOTIFICATIONS, b"\x03" + struct.pack(">I", uid) + b"\x01"))
+    assert until(lambda: ancs(halo, 4))
+    assert ancs(halo, 4)[0] == bytes([ANCS, 4]) + struct.pack(">I", uid) + b"\x01\x00"
+    assert emu.get_ancs_actions() == [(uid, "negative")]
+
+    halo.send(message(NOTIFICATIONS, b"\x00"))
+    time.sleep(0.2)
+    emu.inject_ancs_notification("Later", "not sent")
+    time.sleep(0.3)
+    assert len(ancs(halo, 1)) == 2
+
+
+def test_notification_requests_that_fail_say_why(halo):
+    halo.emu.set_ancs_available(True)
+    halo.send(message(NOTIFICATIONS, b"\x02" + struct.pack(">I", 7)))  # before turning them on
+    assert until(lambda: [n for n in halo.sent(NOTICE) if n[1] == 8])
+    assert [n for n in halo.sent(NOTICE) if n[1] == 8][0][2:] == b"notifications are off"
+    halo.send(message(NOTIFICATIONS, b"\x01"))
+    halo.send(message(NOTIFICATIONS, b"\x02" + struct.pack(">I", 999)))  # no such notification
+    assert until(lambda: [p for p in ancs(halo, 2) if p[6] == 255])
+    assert [p for p in ancs(halo, 2) if p[6] == 255][0][7:] == b"invalid_parameter"
+
+
+def test_sound_effects_play_with_their_options_and_the_speaker_comes_back(halo):
+    sound, speaker = halo.emu._sound, halo.emu._speaker
+    halo.send(SPEAKER_START)
+    assert until(lambda: speaker._streaming)
+    halo.send(message(SOUND, struct.pack(">BHI", 50, 300, 42) + b"pickup"))
+    assert until(lambda: sound.played)
+    assert sound.played[-1] == ("pickup", 42, 50, 300)
+    assert not speaker._streaming  # the stream waits for the sound
+    assert until(lambda: speaker._streaming, 2)
+    assert speaker.config["volume"] == 60
+    # The SDK example's TxSoundEffect, on its own code
+    halo.send(message(SOUND_EFFECT, struct.pack(">I", 123456) + b"jump"))
+    assert until(lambda: sound.played[-1][:2] == ("jump", 123456))
+    assert not [n for n in halo.sent(NOTICE) if n[1] in (4, 9)]
+
+
+@pytest.mark.parametrize("preset", ["pickup", "laser", "explosion", "powerup", "hit", "jump", "blip"])
+def test_every_preset_plays(halo, preset):
+    halo.send(message(SOUND, struct.pack(">BHI", 100, 10000, 0xFFFFFFFF) + preset.encode()))
+    assert until(lambda: halo.emu._sound.played and halo.emu._sound.played[-1][0] == preset)
+    assert not [n for n in halo.sent(NOTICE) if n[1] == 9]
+
+
+def test_a_bad_sound_is_noticed(halo):
+    halo.send(message(SOUND, struct.pack(">BHI", 50, 300, 1) + b"kazoo"))
+    assert until(lambda: [n for n in halo.sent(NOTICE) if n[1] == 9])
+    assert [n for n in halo.sent(NOTICE) if n[1] == 9][0][2:] == b"unknown sound preset"
+
+
+def test_setting_the_clock_does_not_disturb_the_program(halo):
+    halo.send(message(STANDBY, bytes([0, 16, 0, 0, 5])))  # idle standby after 5 s
+    stamp = int(time.time())
+    halo.send(message(SYSTEM, struct.pack(">BIHh", 1, stamp, 500, -300)))
+    halo.send(message(SYSTEM, b"\x02"))
+    assert until(lambda: halo.sent(SYSTEM_INFO))
+    clock = halo.emu._time
+    assert abs(clock._utc_base + time.monotonic() - (stamp + 0.5)) < 1
+    assert clock._format_zone() == "-05:00"
+    time.sleep(0.5)
+    assert not halo.emu.in_standby  # the clock jumped years, the idle timer did not
+
+
+def test_system_info_reports_voltage_and_memory(halo):
+    halo.send(message(SYSTEM, b"\x02"))
+    assert until(lambda: halo.sent(SYSTEM_INFO))
+    mv, level, charging, total, free, largest, lua = struct.unpack(">HBBIIII", halo.sent(SYSTEM_INFO)[0][1:])
+    assert 3000 < mv < 4500 and 0 < level <= 100 and charging in (0, 1)
+    assert total > free > 0 and 0 < largest <= free and lua > 0

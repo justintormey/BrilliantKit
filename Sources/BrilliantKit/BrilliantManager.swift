@@ -187,6 +187,15 @@ public final class BrilliantManager {
     public var onTripleTap: (() -> Void)?
     /// IMU readings while `startIMU` is on, smoothed, with pitch and roll. Halo only.
     public var onIMU: ((IMUData) -> Void)?
+    /// An iPhone notification arrived, changed or went (Halo, after `setNotifications(true)`).
+    public var onNotification: ((GlassesNotification) -> Void)?
+    /// Whether a paired iPhone can send notifications, when that changes.
+    public var onNotificationsAvailable: ((Bool) -> Void)?
+    /// Whether the glasses forward iPhone notifications. Kept across reconnects.
+    public private(set) var notificationsEnabled = false
+    /// Set the glasses' clock and time zone from the phone each time the program
+    /// starts (Halo). The glasses count from 0 at power-on otherwise.
+    public var setsClockOnConnect = true
     /// The glasses stopped the microphone themselves, for example for a call.
     /// The text says why.
     ///
@@ -262,6 +271,7 @@ public final class BrilliantManager {
     private var replyWaiters: [UInt8: [(id: UUID, continuation: CheckedContinuation<Data, Error>)]] = [:]
     /// The IMU stream the app asked for, sent again whenever the program starts.
     private var imuInterval: Double?
+    private var notificationTextParts: [UInt8: Data] = [:]
     private var imuReader: RxIMU?
     private var photo = PhotoAssembler()
     private var micDecoder = LC3MicDecoder()
@@ -574,6 +584,8 @@ public final class BrilliantManager {
             panTask?.cancel()
             panTask = Task { await sendPan() }
             if isHalo, let imuInterval { Task { try? await send(.sensors, Data([Self.imuUnits(imuInterval)])) } }
+            if isHalo, setsClockOnConnect { Task { try? await setClock() } }
+            if isHalo, notificationsEnabled { Task { try? await send(.notifications, Data([1])) } }
         } catch {
             logEvent("Could not start the glasses program: \(error.localizedDescription)")
             if connectionState == .luaLoading {
@@ -1183,6 +1195,130 @@ public final class BrilliantManager {
         return data
     }
 
+    // MARK: - iPhone notifications (Halo)
+
+    /// Starts or stops forwarding the paired iPhone's notifications to `onNotification`.
+    /// The first time, iOS asks the user to allow the glasses to see notifications.
+    /// Notifications the phone already holds arrive first, with `wasThereBefore`.
+    /// Throws `notReady` unless `.ready`, `notSupported` on Frame.
+    public func setNotifications(_ on: Bool) async throws {
+        guard connectionState == .ready else { throw BrilliantError.notReady }
+        guard isHalo else { throw BrilliantError.notSupported }
+        notificationsEnabled = on
+        try await send(.notifications, Data([on ? 1 : 0]))
+    }
+
+    /// A notification's text, read from the phone. Throws `luaError` with the phone's
+    /// reason (for example "invalid_parameter" for a notification it no longer has).
+    public func notificationText(_ uid: UInt32) async throws -> NotificationText {
+        notificationTextParts = [:]
+        let reply = try await request(.notifications, Data([2]) + Self.bigEndian(uid), reply: .notification)
+        var fields: [UInt8: Data] = [:]
+        var rest = reply.dropFirst(5)   // code and uid
+        while rest.count >= 3 {
+            let id = rest[rest.startIndex]
+            let length = Int(rest[rest.startIndex + 1]) << 8 | Int(rest[rest.startIndex + 2])
+            fields[id] = Data(rest.dropFirst(3).prefix(length))
+            rest = rest.dropFirst(3 + length)
+        }
+        return NotificationText(uid: uid, fields: fields)
+    }
+
+    /// Performs one of a notification's actions on the phone, such as Decline.
+    public func perform(_ action: NotificationAction, on uid: UInt32) async throws {
+        _ = try await request(.notifications, Data([3]) + Self.bigEndian(uid) + Data([action.rawValue]),
+                              reply: .notification)
+    }
+
+    /// The name the phone shows for an app (`appIdentifier` from `notificationText`), or nil.
+    public func appName(for appIdentifier: String) async throws -> String? {
+        let reply = try await request(.notifications, Data([4]) + Data(appIdentifier.utf8), reply: .notification)
+        return reply.isEmpty ? nil : String(decoding: reply, as: UTF8.self)
+    }
+
+    private func receivedNotificationReport(_ payload: Data) {
+        guard let kind = payload.first else { return }
+        let body = Data(payload.dropFirst())
+        let code = KitReport.notification.rawValue
+        func failed(_ error: String) -> Bool {
+            guard !error.isEmpty else { return false }
+            finishReply(code, .failure(BrilliantError.luaError(error)))
+            return true
+        }
+        func string(_ data: inout Data) -> String {
+            guard let length = data.first else { return "" }
+            let text = String(decoding: data.dropFirst().prefix(Int(length)), as: UTF8.self)
+            data = Data(data.dropFirst(1 + Int(length)))
+            return text
+        }
+        switch kind {
+        case 0:
+            onNotificationsAvailable?(body.first == 1)
+        case 1:
+            if let notification = GlassesNotification.parse(body) { onNotification?(notification) }
+        case 2:
+            // [uid u32][field][piece]; field 255 ends the text, holding the phone's error if any.
+            guard body.count >= 5 else { return }
+            let field = body[body.startIndex + 4], piece = Data(body.dropFirst(5))
+            if field != 255 {
+                notificationTextParts[field, default: Data()] += piece
+                return
+            }
+            if failed(String(decoding: piece, as: UTF8.self)) { return }
+            var packed = Data([code]) + body.prefix(4)
+            for (id, text) in notificationTextParts.sorted(by: { $0.key < $1.key }) {
+                packed += Data([id, UInt8(text.count >> 8), UInt8(text.count & 0xFF)]) + text
+            }
+            notificationTextParts = [:]
+            finishReply(code, .success(packed))
+        case 3:
+            var rest = body
+            let error = string(&rest)
+            _ = string(&rest)   // the app identifier asked about
+            if !failed(error) { finishReply(code, .success(Data(string(&rest).utf8))) }
+        case 4:
+            var rest = Data(body.dropFirst(5))
+            if !failed(string(&rest)) { finishReply(code, .success(Data())) }
+        default:
+            break
+        }
+    }
+
+    private static func bigEndian(_ value: UInt32) -> Data {
+        withUnsafeBytes(of: value.bigEndian) { Data($0) }
+    }
+
+    // MARK: - Sound effects and the system (Halo)
+
+    /// Plays one of the firmware's sound effects. A speaker stream pauses for it and
+    /// starts again after. `seed` varies the sound; the same seed plays the same sound.
+    /// A preset the firmware does not know shows as a glasses notice in `onEvent`.
+    public func playSound(_ effect: SoundEffect, volume: Int = 20, duration: Duration = .seconds(1),
+                          seed: UInt32 = 0) async throws {
+        guard connectionState == .ready else { throw BrilliantError.notReady }
+        guard isHalo else { throw BrilliantError.notSupported }
+        let millis = max(1, min(10_000, Int(duration.components.seconds * 1000
+            + duration.components.attoseconds / 1_000_000_000_000_000)))
+        var payload = Data([UInt8(max(0, min(100, volume))), UInt8(millis >> 8), UInt8(millis & 0xFF)])
+        payload += Self.bigEndian(seed) + Data(effect.rawValue.utf8)
+        try await send(.soundEffect, payload)
+    }
+
+    /// Sets the glasses' clock (`frame.time.utc`) and time zone (`frame.time.zone`).
+    /// Done on each connect while `setsClockOnConnect` is on.
+    public func setClock(to date: Date = Date(), timeZone: TimeZone = .current) async throws {
+        guard connectionState == .ready else { throw BrilliantError.notReady }
+        guard isHalo else { throw BrilliantError.notSupported }
+        try await send(.system, clockPayload(date, timeZone))
+    }
+
+    /// Battery voltage and memory, read now.
+    public func systemInfo() async throws -> GlassesSystemInfo {
+        let reply = try await request(.system, Data([2]), reply: .systemInfo)
+        guard let info = GlassesSystemInfo.parse(reply.dropFirst()) else { throw BrilliantError.invalidData }
+        return info
+    }
+
     private func requireCapability(_ capability: HaloCapabilities) throws {
         guard connectionState == .ready else { throw BrilliantError.notReady }
         guard isHalo, capabilities.contains(capability) else { throw BrilliantError.notSupported }
@@ -1331,8 +1467,11 @@ public final class BrilliantManager {
             // Halo: [1 single, 2 double, 3 triple]. Frame's SDK tap.lua sends no kind: one tap.
             tapped(Int(payload.first ?? 1))
 
-        case .displayState, .cameraStats, .autoExposureResult, .metering:
+        case .displayState, .cameraStats, .autoExposureResult, .metering, .systemInfo:
             finishReply(code, .success(message))
+
+        case .notification:
+            receivedNotificationReport(payload)
 
         case .imu:
             if readyWaiter != nil, let version = payload.first, (1...2).contains(version) {
@@ -1410,6 +1549,13 @@ public final class BrilliantManager {
             for code in [KitReport.cameraStats, .autoExposureResult, .metering] {
                 finishReply(code.rawValue, .failure(BrilliantError.notSupported))
             }
+        case 8:
+            // A notifications request the glasses refused: off, busy, or no iPhone.
+            finishReply(KitReport.notification.rawValue, .failure(BrilliantError.luaError(text)))
+        case 9:
+            break   // a sound effect that did not play; logged above
+        case 10:
+            finishReply(KitReport.systemInfo.rawValue, .failure(BrilliantError.luaError(text)))
         default: break
         }
     }

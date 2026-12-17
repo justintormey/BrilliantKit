@@ -77,6 +77,28 @@ final class SDKVirtualHaloTests: XCTestCase {
         try await msg.stopFrameApp()
     }
 
+    /// brilliant_msg/examples/compress_decompress.py: LZ4 sent, unpacked by frame.compression, printed back.
+    func testTheSDKCompressDecompressExample() async throws {
+        let app = """
+            function decomp_func(data)
+                print(data)
+            end
+            frame.compression.process_function(decomp_func)
+            function ble_func(data)
+                frame.compression.decompress(data, 1024)
+            end
+            frame.bluetooth.receive_callback(ble_func)
+            """
+        try await msg.ble.uploadFileFromString(app, framePath: "frame_app.lua")
+        _ = try await msg.ble.sendLua("require('frame_app');print(0)", awaitPrint: true)
+        msg.attachPrintResponseHandler { [unowned self] in printed.append($0.trimmingCharacters(in: .newlines)) }
+        let original = Data(String(repeating: "B", count: 100).utf8)
+        XCTAssertLessThan(LZ4.compressFrame(original).count, 40)
+        try await msg.ble.sendCompressedData(original)
+        try await until("the text back") { self.printed.contains(String(repeating: "B", count: 100)) }
+        msg.detachPrintResponseHandler()
+    }
+
     func testFortyKilobytesUploadAndReadBack() async throws {
         let line = "-- caf\u{e9} \u{2603} \"quoted\" 'single' back\\slash\ttab\n"
         let content = String(repeating: line, count: 40 * 1024 / line.utf8.count + 1)

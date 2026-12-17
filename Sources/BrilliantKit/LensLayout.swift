@@ -17,6 +17,13 @@ public struct LensRow: Equatable, Sendable {
     public var color: LensColor
     /// Plain ASCII; see `LensLayout.plain(_:)`. One character is 16 pixels wide.
     public var text: String
+
+    public init(x: Int, y: Int, color: LensColor = .white, text: String) {
+        self.x = x
+        self.y = y
+        self.color = color
+        self.text = text
+    }
 }
 
 /// Fits text on Halo's round 256 x 256 screen.

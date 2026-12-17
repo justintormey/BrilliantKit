@@ -10,7 +10,7 @@ Unofficial. Not affiliated with or endorsed by Brilliant Labs or Google; product
 
 ## Status
 
-Version 0.14.0. It passes its tests in Brilliant's Halo emulator, and has held conversations with the real Gemini and ElevenLabs services, photos included, through that virtual Halo. **It has not yet run on a real Halo**, so the speaker, echo cancelling, standby and sound wake added in 0.8.0 are tested only in the emulator. The API may change before 1.0.
+Version 0.15.0. It passes its tests in Brilliant's Halo emulator, and has held conversations with the real Gemini and ElevenLabs services, photos included, through that virtual Halo. **It has not yet run on a real Halo**, so the speaker, echo cancelling, standby and sound wake added in 0.8.0 are tested only in the emulator. The API may change before 1.0.
 
 - Replies play from Halo's own speaker when the glasses can cancel their echo, so you can talk over a reply. Otherwise they play on the iPhone, and with its loudspeaker you cannot talk over a reply, because the glasses would hear it too. Headphones avoid this.
 - The glasses can sleep when idle and wake on the button or a voice (`standbyPolicy`, `enterStandby`, `onWake`), and report battery and charging.
@@ -40,7 +40,7 @@ Run [Athena](https://github.com/justintormey/athena) or your own app and [open a
 iOS 17 or newer, Xcode 26 or newer (Swift 6.2).
 
 ```swift
-.package(url: "https://github.com/justintormey/BrilliantKit", from: "0.14.0")
+.package(url: "https://github.com/justintormey/BrilliantKit", from: "0.15.0")
 ```
 
 Then add the products you use to your target:
@@ -110,6 +110,24 @@ glasses.onIMU = { reading in
 try await glasses.startIMU(interval: 0.1, smoothing: 5)
 glasses.onTripleTap = { print("three taps") }
 try await glasses.setCameraControl(.redBalance, 1100)   // Q10: 1024 is 1.0
+```
+
+### iPhone notifications, sound effects and the clock on Halo
+
+Halo reads the paired iPhone's notifications itself (Apple's Notification Center Service); the kit forwards them to your app and can read their text and press their buttons. The clock is set from the phone each time the program starts (`setsClockOnConnect`).
+
+```swift
+glasses.onNotification = { note in
+    guard note.event == .added else { return }
+    Task {
+        let text = try await glasses.notificationText(note.uid)
+        try await glasses.show([LensRow(x: 40, y: 100, text: text.title ?? ""),
+                                LensRow(x: 40, y: 124, text: text.message ?? "")])
+        try await glasses.playSound(.blip, volume: 40, duration: .milliseconds(200))
+    }
+}
+try await glasses.setNotifications(true)   // iOS asks the user the first time
+let info = try await glasses.systemInfo()  // battery volts, memory free
 ```
 
 ### Firmware updates

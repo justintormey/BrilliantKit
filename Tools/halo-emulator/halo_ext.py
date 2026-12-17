@@ -134,6 +134,7 @@ class ExtSoundStub(SoundStub):
     def __init__(self, stop_event) -> None:
         super().__init__(stop_event)
         self.tones: list[int] = []
+        self.played: list[tuple] = []  # (name, seed, volume, duration_ms) of every sound that started
         self.asked = 0
 
     def play_async(self, name: Any = None, opts: Any = None) -> object:
@@ -142,6 +143,9 @@ class ExtSoundStub(SoundStub):
         if result is True:
             seed = opts["seed"] if opts is not None else None
             self.tones.append(int(seed) if seed is not None else 0)
+            name = name.decode("latin-1") if isinstance(name, bytes) else name
+            field = (lambda key: opts[key] if opts is not None else None)
+            self.played.append((name, field("seed"), field("volume"), field("duration_ms")))
         return result
 
 
