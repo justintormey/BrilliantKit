@@ -14,17 +14,19 @@ from PIL import Image
 
 RESOURCES = Path(__file__).parents[2] / "Sources/BrilliantKit/Resources"
 APP = RESOURCES / "halo_app.lua"
-LIBS = [RESOURCES / "sdk-lua" / name for name in ("data.min.lua", "camera.min.lua")]
+LIBS = [RESOURCES / "sdk-lua" / name for name in ("data.min.lua", "camera.min.lua", "imu.min.lua")]
 # Glasses to phone: the SDK's codes, then the kit's own (KitReport in Swift)
 ACK = 0x01
 MIC_DATA, MIC_END, PHOTO_DATA, PHOTO_END = 5, 6, 7, 8
-TAP, CLICK, BATTERY = 0x09, 0x0B, 0x0C
+TAP, CLICK, BATTERY, IMU = 0x09, 0x0B, 0x0C, 0x0A
+AUTOEXP_RESULT, METERING = 0x11, 0x12
 READY, NOTICE, SPEAKER_STATS, STANDBY_ENTERED, KEEPALIVE = 0x90, 0x91, 0x92, 0x93, 0x94
-MIC_GAP, MIC_STARTED, DISPLAY_STATE = 0x95, 0x96, 0x97
+MIC_GAP, MIC_STARTED, DISPLAY_STATE, CAMERA_STATS = 0x95, 0x96, 0x97, 0x98
 # Phone to glasses: TxCaptureSettings, then the kit's own (KitCommand in Swift)
 TAKE_PHOTO = 0x0D
+MANUAL_EXPOSURE, AUTO_EXPOSURE, AUTO_EXPOSURE_STEP = 0x0C, 0x0E, 0x0F
 SCREEN, BUTTON_SEEN, PAN, MIC, SPEAKER, STANDBY, WAKE = 0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86
-DRAW = 0x87
+DRAW, SENSE, CAMERA_CONTROL = 0x87, 0x88, 0x89
 # TxCaptureSettings(resolution=640, quality_index=2).pack()
 PHOTO = bytes([2, 0x01, 0x40, 0x00, 0x8C, 0])
 
@@ -122,7 +124,9 @@ def halo(tmp_path):
 
 def test_ready_message_and_battery(halo):
     ready = halo.sent(READY)[0]
-    assert ready[1] == 4
+    assert ready[1] == 5
+    assert ready[2] & 128  # the emulator has picture controls
+    assert not ready[2] & 64  # but no exposure control
     assert ready[2] & 0b10  # the emulator has an echo canceller
     assert ready[3:].decode() == "0.8.34-emulator"
     assert until(lambda: halo.sent(BATTERY))
@@ -1099,3 +1103,84 @@ def test_a_bad_drawing_is_reported_and_the_program_goes_on(halo):
     assert until(lambda: len([n for n in halo.sent(NOTICE) if n[1] == 6]) == 2)
     halo.send(screen((10, 100, 0, "STILL HERE")))
     assert until(lambda: halo.lit())
+
+
+# Motion and camera controls (sdk-parity group 3)
+
+def test_imu_streams_while_asked_and_pitch_reads_the_tilt(halo):
+    # Halo's accelerometer die: host (x, y, z) = (-dev.z, dev.y, dev.x) / 1000 (imu.lua).
+    # Device (866, 500, 0) is the head tilted 30 degrees forward.
+    halo.emu.set_imu_raw(compass=(10.0, 20.0, 30.0), accel=(866.0, 500.0, 0.0))
+    halo.send(message(SENSE, bytes([5])))  # every 50 ms
+    assert until(lambda: len(halo.sent(IMU)) >= 3)
+    reading = halo.sent(IMU)[0]
+    assert len(reading) == 26
+    compass = struct.unpack("<3f", reading[2:14])
+    ax, ay, az = struct.unpack("<3f", reading[14:26])
+    assert compass == (10.0, 30.0, -20.0)
+    import math
+    assert abs(math.degrees(math.atan2(ay, az)) - 30) < 0.5
+    halo.send(message(SENSE, bytes([0])))
+    time.sleep(0.2)
+    count = len(halo.sent(IMU))
+    time.sleep(0.3)
+    assert len(halo.sent(IMU)) == count
+
+
+def test_picture_control_is_set_and_stats_come_back(halo):
+    halo.send(message(CAMERA_CONTROL, bytes([1, 2]) + struct.pack(">i", 1200)))  # RED_BALANCE
+    assert until(lambda: halo.emu._camera._ctrls[2] == 1200)
+    halo.send(message(CAMERA_CONTROL, bytes([2])))
+    assert until(lambda: halo.sent(CAMERA_STATS))
+    assert len(halo.sent(CAMERA_STATS)[0]) == 37
+    assert not halo.sent(NOTICE)
+
+
+def test_a_bad_camera_control_and_exposure_on_halo_are_noticed(halo):
+    halo.send(message(CAMERA_CONTROL, bytes([1, 99]) + struct.pack(">i", 1)))
+    halo.send(message(MANUAL_EXPOSURE, bytes(9)))
+    assert until(lambda: len([n for n in halo.sent(NOTICE) if n[1] == 7]) == 2)
+    halo.send(screen((10, 100, 0, "STILL HERE")))
+    assert until(lambda: halo.lit())
+
+
+FAKE_AUTO = """
+frame.camera.set_shutter = function(v) applied = {shutter = v} end
+frame.camera.set_gain = function(v) applied.gain = v end
+frame.camera.set_white_balance = function(r, g, b) applied.wb = {r, g, b} end
+frame.camera.auto = function(s)
+    return {error = 0.5, shutter = applied.shutter, analog_gain = applied.gain, red_gain = applied.wb[1],
+            green_gain = applied.wb[2], blue_gain = applied.wb[3],
+            brightness = {center_weighted_average = 0.25, scene = 0.5,
+                          matrix = {r = 0.1, g = 0.2, b = 0.3, average = 0.2},
+                          spot = {r = 0.4, g = 0.5, b = 0.6, average = 0.5}}}
+end
+frame.fpga_read = function(addr, n) return string.char(1, 2, 3, 4, 5, 6) end
+"""
+
+
+def test_exposure_messages_run_through_camera_lua_where_the_firmware_has_them(tmp_path):
+    # Halo firmware has no frame.camera.auto; Frame's does. Stand-ins prove the kit
+    # program hands the SDK's messages to camera.lua and its replies come back.
+    h = Halo(tmp_path, globals_lua="applied = {}\n" + FAKE_AUTO)
+    try:
+        assert h.sent(READY)[0][2] & 64
+        # TxManualExpSettings(manual_shutter=4000, manual_analog_gain=20, red 300, green 64, blue 500)
+        h.send(message(MANUAL_EXPOSURE, bytes.fromhex("0fa014012c00400" + "1f4")))
+        h.send(message(AUTO_EXPOSURE_STEP))
+        assert until(lambda: h.sent(AUTOEXP_RESULT))
+        values = struct.unpack("<16f", h.sent(AUTOEXP_RESULT)[0][1:65])
+        assert values[:6] == (0.5, 4000.0, 20.0, 300.0, 64.0, 500.0)
+        h.send(message(METERING))
+        assert until(lambda: h.sent(METERING))
+        assert h.sent(METERING)[0] == bytes([METERING, 1, 2, 3, 4, 5, 6])
+        assert not h.sent(NOTICE)
+    finally:
+        h.emu.stop()
+
+
+def test_raw_capture_sends_the_jpeg_without_its_header(halo):
+    halo.send(message(TAKE_PHOTO, PHOTO[:5] + b"\x01"))
+    assert until(lambda: halo.sent(PHOTO_END), seconds=6)
+    data = b"".join(p[1:] for p in halo.sent(PHOTO_DATA))
+    assert data and not data.startswith(b"\xff\xd8")

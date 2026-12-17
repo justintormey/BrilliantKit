@@ -60,11 +60,13 @@ final class ProtocolTests: XCTestCase {
 
     func testKitOwnCodesStayInTheReservedBlock() {
         // The SDK uses nothing at or above 0x80 (its examples stop at 0x70).
-        let sdk: Set<UInt8> = [0x01, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0B, 0x0C]
+        let sdk: Set<UInt8> = [0x01, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x11, 0x12]
         for report in KitReport.allCases where !sdk.contains(report.rawValue) {
             XCTAssertTrue((0x90...0x9F).contains(report.rawValue), "\(report)")
         }
-        let frameOnly: Set<KitCommand> = [.textDisplay, .hudBitmap, .capture]
+        // Frame programs' codes, and the SDK examples' camera codes camera.lua reads.
+        let frameOnly: Set<KitCommand> = [.textDisplay, .hudBitmap, .capture, .manualExposure, .autoExposure,
+                                          .autoExposureStep, .metering]
         for command in KitCommand.allCases where !frameOnly.contains(command) {
             XCTAssertTrue((0x80...0x8F).contains(command.rawValue), "\(command)")
         }

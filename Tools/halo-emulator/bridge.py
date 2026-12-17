@@ -4,6 +4,8 @@
     port + 1000                      controls, one JSON object per line:
       {"button": "single"}           press ("single", "double", "long")
       {"tap": "double"}
+      {"imu_raw": {"compass": [x, y, z], "accel": [x, y, z]}}
+                                     the IMU's raw readings, as the dies give them
       {"mic": "<base64 bytes>"}      sound for the microphone: PCM, or LC3 frames
                                      when the program asked for LC3 (bytes go in as given)
       {"picture": "<base64 image>"}  what the camera sees
@@ -119,6 +121,9 @@ class Glasses:
             getattr(self.emu, f"inject_button_{command['button']}")()
         if "tap" in command:
             self.emu.inject_imu_tap(command["tap"])
+        if "imu_raw" in command:
+            raw = command["imu_raw"]
+            self.emu.set_imu_raw(compass=tuple(raw["compass"]), accel=tuple(raw["accel"]))
         if "mic" in command:
             self.emu.inject_microphone_data(base64.b64decode(command["mic"]))
         if "picture" in command:

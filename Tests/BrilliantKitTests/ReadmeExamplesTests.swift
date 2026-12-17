@@ -44,6 +44,18 @@ private func drawingOnHalo(_ glasses: BrilliantManager, jpeg: Data) async throws
     try await glasses.setBrightness(50)
 }
 
+@MainActor
+private func motionOnHalo(_ glasses: BrilliantManager) async throws {
+    let calibration = MagCalibration()   // Halo's default alignment; or MagCalibration.load(from:)
+    glasses.onIMU = { reading in
+        let heading = calibration.heading(mag: reading.compass, accel: reading.accel)
+        print("pitch \(Int(reading.pitch))°, heading \(Heading.degreesToCardinal(heading))")
+    }
+    try await glasses.startIMU(interval: 0.1, smoothing: 5)
+    glasses.onTripleTap = { print("three taps") }
+    try await glasses.setCameraControl(.redBalance, 1100)   // Q10: 1024 is 1.0
+}
+
 private struct TalkView: View {
     let apiKey: String                      // The user's own key, kept in the Keychain.
     @State private var glasses = BrilliantManager()

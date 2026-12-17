@@ -2,6 +2,16 @@
 
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [0.13.0] - 2026-12-17
+
+Motion, taps and camera controls, as brilliant_sdk has them. Nothing that worked before changes.
+
+- **New motion types, with the SDK's names:** `RxIMU` (smoothed readings with pitch and roll), `IMUData`, `IMURawData`, `Heading` (basic and tilt-compensated headings, declination, compass points) and `MagCalibration`, which reads and writes the SDK's calibration file and solves hard iron and the magnetometer's alignment from a tumble as the SDK does.
+- **New camera messages:** `TxAutoExpSettings`, `TxManualExpSettings`, `RxAutoExpResult` and `RxMeteringData`, packed and read byte for byte as the SDK does, for Frame programs and firmware with `frame.camera.auto`.
+- **`BrilliantManager` on Halo:** `startIMU`/`stopIMU` with `onIMU` (on again by itself after a reconnect); `onDoubleTap` and `onTripleTap` next to `onTap` (single taps, as before); `setCameraControl` (white balance, black level, gamma, JPEG quality) and `cameraStats()`; `setManualExposure`, `setAutoExposure`, `autoExposureStep()` and `metering()` where the firmware has exposure control (`HaloCapabilities.exposureControl`; Halo's firmware does not yet, so they throw `notSupported` there).
+- Kit protocol 5: new `sensors` (0x88) and `cameraControl` (0x89) commands, the SDK examples' exposure codes, and `imu`, `autoExposureResult`, `metering` and `cameraStats` (0x98) reports. The kit program now also loads the SDK's `imu.lua`.
+- Tests: the SDK's heading and calibration test vectors; the solver on the SDK's own tumble data recovers what the SDK recovers; exposure bytes and IMU, auto exposure and metering messages recorded from the SDK (`Tools/sdk-golden/make_sensor_fixtures.py`); on the virtual Halo, a 30° head tilt reads as 30° pitch, a triple tap reaches only `onTripleTap`, and picture controls and stats round-trip.
+
 ## [0.12.0] - 2026-12-17
 
 Pictures and text on the lens, as brilliant_sdk draws them. Nothing that worked before changes.

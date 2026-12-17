@@ -62,6 +62,11 @@ public struct HaloCapabilities: OptionSet, Sendable {
     public static let displayPan = HaloCapabilities(rawValue: 1 << 4)
     /// The glasses report whether they are charging (`BrilliantManager.isCharging`).
     public static let chargingReport = HaloCapabilities(rawValue: 1 << 5)
+    /// The firmware sets shutter, gain and white balance (`frame.camera.auto`):
+    /// `BrilliantManager.setManualExposure` and the rest. Frame's firmware has it; Halo's does not yet.
+    public static let exposureControl = HaloCapabilities(rawValue: 1 << 6)
+    /// Halo's picture controls (`frame.camera.mpix`): `BrilliantManager.setCameraControl`, `cameraStats`.
+    public static let pictureControls = HaloCapabilities(rawValue: 1 << 7)
 }
 
 /// How Halo's microphone sound travels over Bluetooth.
@@ -174,8 +179,14 @@ public final class BrilliantManager {
     public var onButtonDouble: (() -> Void)?
     /// A long press of Halo's button.
     public var onButtonLong: (() -> Void)?
-    /// A tap on the frame (Frame and Halo).
+    /// A tap on the frame (Frame and Halo). One tap only: two and three are `onDoubleTap`, `onTripleTap`.
     public var onTap: (() -> Void)?
+    /// Two quick taps on Halo's frame.
+    public var onDoubleTap: (() -> Void)?
+    /// Three quick taps on Halo's frame.
+    public var onTripleTap: (() -> Void)?
+    /// IMU readings while `startIMU` is on, smoothed, with pitch and roll. Halo only.
+    public var onIMU: ((IMUData) -> Void)?
     /// The glasses stopped the microphone themselves, for example for a call.
     /// The text says why.
     ///
@@ -247,7 +258,11 @@ public final class BrilliantManager {
     private var lastWrite: Task<Void, Error>?
     private var readyWaiter: (id: UUID, continuation: CheckedContinuation<Void, Error>)?
     private var photoWaiter: (id: UUID, continuation: CheckedContinuation<Data, Error>)?
-    private var brightnessWaiters: [(id: UUID, continuation: CheckedContinuation<Int, Error>)] = []
+    /// Callers waiting for a reply message, by its report code.
+    private var replyWaiters: [UInt8: [(id: UUID, continuation: CheckedContinuation<Data, Error>)]] = [:]
+    /// The IMU stream the app asked for, sent again whenever the program starts.
+    private var imuInterval: Double?
+    private var imuReader: RxIMU?
     private var photo = PhotoAssembler()
     private var micDecoder = LC3MicDecoder()
     /// The running microphone stream sends LC3 (from the glasses' `micStarted`).
@@ -454,7 +469,7 @@ public final class BrilliantManager {
         lastWrite = nil
         finishReady(.failure(BrilliantError.notConnected))
         finishPhoto(.failure(BrilliantError.notConnected))
-        finishBrightness(.failure(BrilliantError.notConnected))
+        for code in replyWaiters.keys { finishReply(code, .failure(BrilliantError.notConnected)) }
     }
 
     private func handle(_ event: GlassesTransportEvent) {
@@ -558,6 +573,7 @@ public final class BrilliantManager {
             sendPolicy()
             panTask?.cancel()
             panTask = Task { await sendPan() }
+            if isHalo, let imuInterval { Task { try? await send(.sensors, Data([Self.imuUnits(imuInterval)])) } }
         } catch {
             logEvent("Could not start the glasses program: \(error.localizedDescription)")
             if connectionState == .luaLoading {
@@ -1088,23 +1104,110 @@ public final class BrilliantManager {
 
     /// The lens brightness the glasses report, 0 to 100. Halo only; `timeout` after 3 seconds.
     public func brightness() async throws -> Int {
+        let reply = try await request(.draw, Data([10]), reply: .displayState)
+        return Int(reply.dropFirst().first ?? 0)
+    }
+
+    // MARK: - Motion (Halo)
+
+    /// Starts IMU readings to `onIMU`, one every `interval` seconds (0.05 to 2.55;
+    /// the program's loop gives about 25 a second at most), averaged over the last
+    /// `smoothing` readings. They start again by themselves after a reconnect,
+    /// until `stopIMU()`. Throws `notReady` unless `.ready`, `notSupported` on Frame.
+    public func startIMU(interval: Double = 0.1, smoothing: Int = 1) async throws {
+        guard connectionState == .ready else { throw BrilliantError.notReady }
+        guard isHalo else { throw BrilliantError.notSupported }
+        imuInterval = interval
+        imuReader = RxIMU(smoothingSamples: smoothing)
+        try await send(.sensors, Data([Self.imuUnits(interval)]))
+    }
+
+    /// Stops the IMU readings.
+    public func stopIMU() async throws {
+        imuInterval = nil
+        imuReader = nil
+        guard connectionState == .ready, isHalo else { return }
+        try await send(.sensors, Data([0]))
+    }
+
+    static func imuUnits(_ interval: Double) -> UInt8 {
+        UInt8(max(5, min(255, (interval * 100).rounded())))
+    }
+
+    // MARK: - Camera controls
+
+    /// Sets one of Halo's picture controls (`frame.camera.mpix`); the next photos use it.
+    /// Throws `notSupported` on Frame or firmware without them (`HaloCapabilities.pictureControls`).
+    public func setCameraControl(_ control: CameraControl, _ value: Int32) async throws {
+        try requireCapability(.pictureControls)
+        var payload = Data([1, control.rawValue])
+        withUnsafeBytes(of: value.bigEndian) { payload.append(contentsOf: $0) }
+        try await send(.cameraControl, payload)
+    }
+
+    /// Colour statistics of the last frame Halo's camera took.
+    public func cameraStats() async throws -> CameraStats {
+        try requireCapability(.pictureControls)
+        let reply = try await request(.cameraControl, Data([2]), reply: .cameraStats)
+        guard let stats = CameraStats.parse(reply) else { throw BrilliantError.invalidData }
+        return stats
+    }
+
+    /// Fixed shutter, gain and white balance (`TxManualExpSettings`). Needs
+    /// `HaloCapabilities.exposureControl`, which Halo's firmware does not have yet.
+    public func setManualExposure(_ settings: TxManualExpSettings) async throws {
+        try requireCapability(.exposureControl)
+        try await send(.manualExposure, settings.pack())
+    }
+
+    /// Settings for `autoExposureStep()` (`TxAutoExpSettings`). Needs `HaloCapabilities.exposureControl`.
+    public func setAutoExposure(_ settings: TxAutoExpSettings) async throws {
+        try requireCapability(.exposureControl)
+        try await send(.autoExposure, settings.pack())
+    }
+
+    /// Runs one step of the firmware's auto exposure and returns what it did.
+    /// Run it about every 100 ms while the camera should adapt. Needs `HaloCapabilities.exposureControl`.
+    public func autoExposureStep() async throws -> AutoExpResult {
+        try requireCapability(.exposureControl)
+        let reply = try await request(.autoExposureStep, Data(), reply: .autoExposureResult)
+        guard let result = AutoExpResult.parse(reply) else { throw BrilliantError.invalidData }
+        return result
+    }
+
+    /// The camera's spot and matrix colour averages. Needs `HaloCapabilities.exposureControl`.
+    public func metering() async throws -> MeteringData {
+        try requireCapability(.exposureControl)
+        let reply = try await request(.metering, Data(), reply: .metering)
+        guard let data = MeteringData.parse(reply) else { throw BrilliantError.invalidData }
+        return data
+    }
+
+    private func requireCapability(_ capability: HaloCapabilities) throws {
+        guard connectionState == .ready else { throw BrilliantError.notReady }
+        guard isHalo, capabilities.contains(capability) else { throw BrilliantError.notSupported }
+    }
+
+    /// Sends a command and waits for the reply message (code first); `timeout` after 3 seconds.
+    private func request(_ command: KitCommand, _ payload: Data, reply: KitReport) async throws -> Data {
         guard connectionState == .ready else { throw BrilliantError.notReady }
         guard isHalo else { throw BrilliantError.notSupported }
         let id = UUID()
         return try await withCheckedThrowingContinuation { continuation in
-            brightnessWaiters.append((id, continuation))
+            replyWaiters[reply.rawValue, default: []].append((id, continuation))
             Task {
-                do { try await send(.draw, Data([10])) } catch { finishBrightness(.failure(error), id: id) }
+                do { try await send(command, payload) } catch { finishReply(reply.rawValue, .failure(error), id: id) }
                 try? await Task.sleep(for: .seconds(3))
-                finishBrightness(.failure(BrilliantError.timeout), id: id)
+                finishReply(reply.rawValue, .failure(BrilliantError.timeout), id: id)
             }
         }
     }
 
-    /// Answers one waiter (`id`), or all of them.
-    private func finishBrightness(_ result: Result<Int, Error>, id: UUID? = nil) {
-        let finished = brightnessWaiters.filter { id == nil || $0.id == id }
-        brightnessWaiters.removeAll { id == nil || $0.id == id }
+    /// Answers one waiter (`id`) for `code`, or all of them.
+    private func finishReply(_ code: UInt8, _ result: Result<Data, Error>, id: UUID? = nil) {
+        let waiting = replyWaiters[code] ?? []
+        let finished = waiting.filter { id == nil || $0.id == id }
+        replyWaiters[code] = waiting.filter { !(id == nil || $0.id == id) }
         for waiter in finished { waiter.continuation.resume(with: result) }
     }
 
@@ -1228,18 +1331,22 @@ public final class BrilliantManager {
             // Halo: [1 single, 2 double, 3 triple]. Frame's SDK tap.lua sends no kind: one tap.
             tapped(Int(payload.first ?? 1))
 
-        case .displayState:
-            finishBrightness(.success(Int(payload.first ?? 0)))
+        case .displayState, .cameraStats, .autoExposureResult, .metering:
+            finishReply(code, .success(message))
+
+        case .imu:
+            if readyWaiter != nil, let version = payload.first, (1...2).contains(version) {
+                // READY from a kit program before 0.11 (protocol 1 or 2) used this code: replace it.
+                capabilities = []
+                programIsStale = true
+                logEvent("The glasses run an older kit program")
+                finishReady(.success(()))
+            } else if let reading = imuReader?.process(message) {
+                onIMU?(reading)
+            }
 
         case .notice:
             noticed(code: payload.first ?? 0, text: String(decoding: payload.dropFirst(), as: UTF8.self))
-
-        case nil where code == 0x0A && readyWaiter != nil && (payload.first ?? 0) < kitProtocolVersion:
-            // READY from a kit program before 0.11 (protocol 1 or 2): replace it.
-            capabilities = []
-            programIsStale = true
-            logEvent("The glasses run an older kit program")
-            finishReady(.success(()))
 
         case nil:
             logEvent("Unknown message 0x\(String(code, radix: 16)) (\(message.count) bytes)")
@@ -1259,7 +1366,12 @@ public final class BrilliantManager {
 
     private func tapped(_ taps: Int) {
         logEvent("Glasses: \(taps) tap\(taps == 1 ? "" : "s")")
-        if taps == 1 { onTap?() }
+        switch taps {
+        case 1: onTap?()
+        case 2: onDoubleTap?()
+        case 3: onTripleTap?()
+        default: break
+        }
     }
 
     /// The glasses' microphone stream ended without MIC_END: the next "on" starts afresh.
@@ -1293,6 +1405,11 @@ public final class BrilliantManager {
             retryLens()
         case 6:
             break   // a drawing failed; logged above
+        case 7:
+            // A camera control the glasses could not do.
+            for code in [KitReport.cameraStats, .autoExposureResult, .metering] {
+                finishReply(code.rawValue, .failure(BrilliantError.notSupported))
+            }
         default: break
         }
     }

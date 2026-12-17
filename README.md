@@ -10,7 +10,7 @@ Unofficial. Not affiliated with or endorsed by Brilliant Labs or Google; product
 
 ## Status
 
-Version 0.12.0. It passes its tests in Brilliant's Halo emulator, and has held conversations with the real Gemini and ElevenLabs services, photos included, through that virtual Halo. **It has not yet run on a real Halo**, so the speaker, echo cancelling, standby and sound wake added in 0.8.0 are tested only in the emulator. The API may change before 1.0.
+Version 0.13.0. It passes its tests in Brilliant's Halo emulator, and has held conversations with the real Gemini and ElevenLabs services, photos included, through that virtual Halo. **It has not yet run on a real Halo**, so the speaker, echo cancelling, standby and sound wake added in 0.8.0 are tested only in the emulator. The API may change before 1.0.
 
 - Replies play from Halo's own speaker when the glasses can cancel their echo, so you can talk over a reply. Otherwise they play on the iPhone, and with its loudspeaker you cannot talk over a reply, because the glasses would hear it too. Headphones avoid this.
 - The glasses can sleep when idle and wake on the button or a voice (`standbyPolicy`, `enterStandby`, `onWake`), and report battery and charging.
@@ -40,7 +40,7 @@ Run [Athena](https://github.com/justintormey/athena) or your own app and [open a
 iOS 17 or newer, Xcode 26 or newer (Swift 6.2).
 
 ```swift
-.package(url: "https://github.com/justintormey/BrilliantKit", from: "0.12.0")
+.package(url: "https://github.com/justintormey/BrilliantKit", from: "0.13.0")
 ```
 
 Then add the products you use to your target:
@@ -95,6 +95,21 @@ try await glasses.showSprite(picture, at: LensPoint(x: 65, y: 65))
 let pages = TxTextPage(layout: CircularTextLayout(fontSize: 22), text: "A longer note, laid out to fit the round lens.")
 if let page = pages.rasterizeNextPage() { try await glasses.showTextPage(page) }
 try await glasses.setBrightness(50)
+```
+
+### Motion, taps and camera controls on Halo
+
+IMU readings with pitch and roll, compass headings with the SDK's magnetometer calibration (`MagCalibration` reads the JSON file its `imu_calibrate.py` writes), taps by count, and Halo's picture controls.
+
+```swift
+let calibration = MagCalibration()   // Halo's default alignment; or MagCalibration.load(from:)
+glasses.onIMU = { reading in
+    let heading = calibration.heading(mag: reading.compass, accel: reading.accel)
+    print("pitch \(Int(reading.pitch))°, heading \(Heading.degreesToCardinal(heading))")
+}
+try await glasses.startIMU(interval: 0.1, smoothing: 5)
+glasses.onTripleTap = { print("three taps") }
+try await glasses.setCameraControl(.redBalance, 1100)   // Q10: 1024 is 1.0
 ```
 
 ### With Gemini Live

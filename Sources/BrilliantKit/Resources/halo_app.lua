@@ -16,22 +16,28 @@
 
 local data = require('data.min')
 local camera = require('camera.min')
+local imu = require('imu.min')
 
-local PROTOCOL = 4
+local PROTOCOL = 5
 
 -- Glasses to phone, SDK codes
 local MIC_DATA, MIC_END = 0x05, 0x06         -- audio.lua
 local TAP, CLICK, BATTERY = 0x09, 0x0b, 0x0c -- tap.lua, RxClick, battery.lua (plus a charging byte)
+local IMU = 0x0a                             -- imu.lua
 -- Glasses to phone, the kit's own
 local READY, NOTICE, SPEAKER_STATS, STANDBY_ENTERED, KEEPALIVE = 0x90, 0x91, 0x92, 0x93, 0x94
-local MIC_GAP, MIC_STARTED, DISPLAY_STATE = 0x95, 0x96, 0x97
+local MIC_GAP, MIC_STARTED, DISPLAY_STATE, CAMERA_STATS = 0x95, 0x96, 0x97, 0x98
 -- Phone to glasses: TxCaptureSettings (camera.lua), then the kit's own
 local TAKE_PHOTO = 0x0d
+-- Phone to glasses: the SDK examples' exposure codes, for firmware with frame.camera.auto (camera.lua)
+local MANUAL_EXPOSURE, AUTO_EXPOSURE, AUTO_EXPOSURE_STEP, METERING = 0x0c, 0x0e, 0x0f, 0x12
 local SCREEN, BUTTON_SEEN, PAN, MIC, SPEAKER, STANDBY, WAKE = 0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86
-local DRAW = 0x87
+local DRAW, SENSE, CAMERA_CONTROL = 0x87, 0x88, 0x89
 
 local NOTICE_PHOTO_FAILED, NOTICE_MIC_LOST, NOTICE_STOPPED, NOTICE_SPEAKER_FAILED, NOTICE_LENS = 1, 2, 3, 4, 5
-local NOTICE_DRAW = 6
+local NOTICE_DRAW, NOTICE_CAMERA = 6, 7
+-- CAMERA_CONTROL's control numbers, by their frame.camera.mpix.cid names
+local CAMERA_CIDS = { [0] = 'BLACK_LEVEL', 'GAMMA_LEVEL', 'RED_BALANCE', 'BLUE_BALANCE', 'JPEG_QUALITY' }
 local COLORS = { [0] = 0xFFFFFF, 0x4DD2FF, 0xFFB000, 0xFF5050, 0x9A9A9A }
 local ROW_HEIGHT = 20
 local LC3_FRAME = 40 -- bytes in one 10 ms LC3 frame at 16 kHz and 32 kbps
@@ -54,6 +60,7 @@ local mic_running = nil -- the running microphone's rate, codec and echo flags
 local mic_lc3, mic_lost, mic_carry = false, 0, ''
 local speaker_on, speaker_cfg = false, nil
 local photo = nil
+local imu_every, next_imu = 0, 0 -- seconds between IMU readings while the phone wants them; 0 is off
 local press_deadline, message_until = nil, nil
 local connected = true
 local ignore_presses_until, next_battery, next_charge_check, was_charging = nil, 0, 0, false
@@ -603,6 +610,40 @@ end
 -- The tap kinds tap.lua sends.
 local TAP_KINDS = { single = 1, double = 2, triple = 3 }
 
+-- CAMERA_CONTROL: [1][control][value int32] sets one of Halo's picture controls;
+-- [2] sends CAMERA_STATS, the last frame's RGB average, minimum and maximum.
+local function camera_control(payload)
+    local mpix = frame.camera.mpix
+    local op = payload:byte(1)
+    if op == 1 then
+        local name = CAMERA_CIDS[payload:byte(2)]
+        if not name then error('unknown camera control ' .. tostring(payload:byte(2))) end
+        mpix.set_ctrl(mpix.cid[name], (string.unpack('>i4', payload, 3)))
+    elseif op == 2 then
+        local st = mpix.get_stats()
+        send(string.pack('>Bi4i4i4i4i4i4i4i4i4', CAMERA_STATS,
+            st.rgb_average_r, st.rgb_average_g, st.rgb_average_b,
+            st.rgb_min_r, st.rgb_min_g, st.rgb_min_b,
+            st.rgb_max_r, st.rgb_max_g, st.rgb_max_b), 1)
+    else
+        error('unknown camera op ' .. tostring(op))
+    end
+end
+
+-- The SDK's exposure messages, run by camera.lua where the firmware has frame.camera.auto.
+local function exposure(kind, payload)
+    if not frame.camera.auto then error('this firmware has no exposure control') end
+    if kind == MANUAL_EXPOSURE then
+        camera.set_manual_exp_settings(camera.parse_manual_exp_settings(payload))
+    elseif kind == AUTO_EXPOSURE then
+        camera.set_auto_exp_settings(camera.parse_auto_exp_settings(payload))
+    elseif kind == AUTO_EXPOSURE_STEP then
+        camera.send_autoexp_result(camera.run_auto_exposure())
+    else
+        camera.send_metering_data()
+    end
+end
+
 local function handle(kind, payload)
     if kind == SCREEN then
         message_until = nil
@@ -621,6 +662,16 @@ local function handle(kind, payload)
         end
     elseif kind == TAKE_PHOTO then
         start_photo(payload)
+    elseif kind == SENSE then
+        -- [IMU interval in 10 ms, 0 off]
+        imu_every = (payload:byte(1) or 0) / 100
+        next_imu = 0
+    elseif kind == CAMERA_CONTROL then
+        local ok, err = try(camera_control, payload)
+        if not ok then notice(NOTICE_CAMERA, err) end
+    elseif kind == MANUAL_EXPOSURE or kind == AUTO_EXPOSURE or kind == AUTO_EXPOSURE_STEP or kind == METERING then
+        local ok, err = try(exposure, kind, payload)
+        if not ok then notice(NOTICE_CAMERA, err) end
     elseif kind == BUTTON_SEEN then
         press_deadline = nil
     elseif kind == SPEAKER then
@@ -680,6 +731,7 @@ local function phone_gone()
     take_messages()
     forget_partials()
     inbox, outbox, press_deadline = {}, {}, nil
+    imu_every = 0
     if was_busy or next(rows) then local_message('PHONE LOST', 'WAITING') end
 end
 
@@ -720,6 +772,10 @@ local function step()
     end
     if mic_on then pump_mic() end
     if photo then pump_photo() end
+    if imu_every > 0 and linked and now() >= next_imu then
+        next_imu = now() + imu_every
+        try(imu.send_imu_data, IMU)
+    end
 
     if mic_on or speaker_on or photo then last_activity = now() end
     if linked then
@@ -737,7 +793,8 @@ local function step()
 end
 
 -- What this firmware can do: bit0 speaker, bit1 echo cancelling, bit2 sound
--- wake, bit3 standby, bit4 display pan, bit5 charging report.
+-- wake, bit3 standby, bit4 display pan, bit5 charging report, bit6 exposure
+-- control (frame.camera.auto), bit7 picture controls (frame.camera.mpix).
 local function capabilities()
     local caps = 0
     if frame.speaker then caps = caps | 1 end
@@ -746,6 +803,8 @@ local function capabilities()
     if frame.standby then caps = caps | 8 end
     if frame.display.set_pan then caps = caps | 16 end
     if frame.battery_charging then caps = caps | 32 end
+    if frame.camera.auto then caps = caps | 64 end
+    if frame.camera.mpix then caps = caps | 128 end
     return caps
 end
 

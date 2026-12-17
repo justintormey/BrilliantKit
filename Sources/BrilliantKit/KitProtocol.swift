@@ -9,6 +9,14 @@ import Foundation
 public enum KitCommand: UInt8, Sendable, CaseIterable {
     /// Frame: `TxPlainText` for the app's Frame program.
     case textDisplay = 0x0B
+    /// `TxManualExpSettings` (SDK `camera.lua`; firmware with `frame.camera.auto`).
+    case manualExposure = 0x0C
+    /// `TxAutoExpSettings` (SDK `camera.lua`; firmware with `frame.camera.auto`).
+    case autoExposure = 0x0E
+    /// Empty: run one auto exposure step and send `autoExposureResult`.
+    case autoExposureStep = 0x0F
+    /// Empty: send `metering` (SDK `camera.lua`).
+    case metering = 0x12
     /// `TxCaptureSettings`: take a photo (SDK `camera.lua`).
     case capture = 0x0D
     /// Frame: a 1-bit bitmap for the app's Frame program.
@@ -30,6 +38,10 @@ public enum KitCommand: UInt8, Sendable, CaseIterable {
     case wake = 0x86
     /// Halo: the app's own drawing, `[op][arguments]` repeated (`LensDrawing`); op 10 asks for `displayState`.
     case draw = 0x87
+    /// Halo: `[IMU interval in 10 ms]`; 0 stops the IMU readings.
+    case sensors = 0x88
+    /// Halo: `[1][control][value Int32 BE]` sets a picture control; `[2]` asks for `cameraStats`.
+    case cameraControl = 0x89
 }
 
 /// Messages from the kit's glasses program. Codes from the SDK's Lua libraries
@@ -48,10 +60,16 @@ public enum KitReport: UInt8, Sendable, CaseIterable {
     case photoEnd = 0x08
     /// A tap, `[1 single, 2 double, 3 triple]` (SDK `tap.lua`).
     case tap = 0x09
+    /// An IMU reading, `[pad][6 × Float32 LE]` (SDK `imu.lua`, `RxIMU`).
+    case imu = 0x0A
     /// A press of Halo's button, `[ClickType]` (SDK `RxClick`).
     case click = 0x0B
     /// `[level 0-100][charging 0/1]` (SDK `battery.lua`, plus the charging byte).
     case battery = 0x0C
+    /// 16 × Float32 LE (SDK `camera.lua`, `RxAutoExpResult`).
+    case autoExposureResult = 0x11
+    /// `[spot r g b][matrix r g b]` (SDK `camera.lua`, `RxMeteringData`).
+    case metering = 0x12
     /// The kit program started: `[protocol][capabilities][firmware version]`.
     case ready = 0x90
     /// Something went wrong on the glasses: `[code][text]`.
@@ -68,8 +86,10 @@ public enum KitReport: UInt8, Sendable, CaseIterable {
     case micStarted = 0x96
     /// `[brightness 0-100]`: the answer to `BrilliantManager.brightness()`.
     case displayState = 0x97
+    /// 9 × Int32 BE: the last frame's RGB average, minimum and maximum.
+    case cameraStats = 0x98
 }
 
 /// The kit program's protocol version, sent in `KitReport.ready`. A program that
 /// reports less is replaced.
-let kitProtocolVersion: UInt8 = 4
+let kitProtocolVersion: UInt8 = 5

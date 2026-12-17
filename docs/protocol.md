@@ -38,7 +38,7 @@ As brilliant_sdk:
 `Tests/BrilliantKitTests/SDKGoldenTests.swift` checks these byte for byte against
 writes recorded from the SDK's own Python code (`Tools/sdk-golden/make_fixtures.py`).
 
-## Message codes (kit protocol 4)
+## Message codes (kit protocol 5)
 
 Codes the SDK uses keep the SDK's meaning. BrilliantKit's own messages use
 `0x80`-`0x8F` (phone to glasses) and `0x90`-`0x9F` (glasses to phone), which the
@@ -49,7 +49,11 @@ SDK does not use.
 | Code | Name | Payload | SDK |
 |---|---|---|---|
 | `0x0B` | `textDisplay` | `TxPlainText` (Frame) | example code |
+| `0x0C` | `manualExposure` | `TxManualExpSettings` | `camera.lua`, example code |
 | `0x0D` | `capture` | `TxCaptureSettings` | `camera.lua` |
+| `0x0E` | `autoExposure` | `TxAutoExpSettings` | `camera.lua`, example code |
+| `0x0F` | `autoExposureStep` | empty; the glasses answer `autoExposureResult` | `camera.lua`, example code |
+| `0x12` | `metering` | empty; the glasses answer `metering` | `camera.lua`, example code |
 | `0x20` | `hudBitmap` | sprite (Frame) | example code |
 | `0x80` | `lensRows` | `LensLayout.payload` | kit |
 | `0x81` | `buttonSeen` | empty | kit |
@@ -59,6 +63,8 @@ SDK does not use.
 | `0x85` | `standby` | policy | kit |
 | `0x86` | `wake` | empty | kit |
 | `0x87` | `draw` | `[op][arguments]` repeated (`LensDrawing`, below) | kit |
+| `0x88` | `sensors` | `[IMU interval in 10 ms]`, 0 stops | kit |
+| `0x89` | `cameraControl` | `[1, control, value Int32]` or `[2]` (stats) | kit |
 
 ### Glasses to phone (`KitReport`)
 
@@ -70,9 +76,12 @@ SDK does not use.
 | `0x07` | `photoData` | JPEG bytes | `camera.lua` (`RxPhoto`) |
 | `0x08` | `photoEnd` | last JPEG bytes, or empty | `camera.lua` (`RxPhoto`) |
 | `0x09` | `tap` | `[1 single, 2 double, 3 triple]` | `tap.lua` (`RxTap`) |
+| `0x0A` | `imu` | `[pad]`, 6 × little-endian `Float32` (compass, accelerometer) | `imu.lua` (`RxIMU`) |
 | `0x0B` | `click` | `[1 single, 2 double, 3 long]` (`ClickType`) | `RxClick` |
 | `0x0C` | `battery` | `[level, charging]` | `battery.lua` |
-| `0x90` | `ready` | `[4, capabilities, firmware…]` | kit |
+| `0x11` | `autoExposureResult` | 16 × little-endian `Float32` | `camera.lua` (`RxAutoExpResult`) |
+| `0x12` | `metering` | `[spot r, g, b, matrix r, g, b]` | `camera.lua` (`RxMeteringData`) |
+| `0x90` | `ready` | `[5, capabilities, firmware…]` | kit |
 | `0x91` | `notice` | `[kind, text…]` | kit |
 | `0x92` | `speakerStats` | 5 × big-endian `UInt32` | kit |
 | `0x93` | `standbyEntered` | `[reason]` | kit |
@@ -80,9 +89,22 @@ SDK does not use.
 | `0x95` | `micGap` | `[frames lost]` | kit |
 | `0x96` | `micStarted` | `[codec, rate/1000]` | kit |
 | `0x97` | `displayState` | `[brightness 0-100]` | kit |
+| `0x98` | `cameraStats` | 9 × big-endian `Int32`: RGB average, minimum, maximum | kit |
 
-A program that answers `ready` with a protocol below 4 (or sends the old `0x0A`
-ready) is stale, and the manager uploads `halo_app.lua` again.
+A program that answers `ready` with a protocol below 5 (or sends the old `0x0A`
+ready, with protocol 1 or 2 where an IMU reading has its pad byte 0) is stale,
+and the manager uploads `halo_app.lua` again.
+
+`ready`'s capability bits: 0 speaker, 1 echo cancelling, 2 sound wake, 3 standby,
+4 display pan, 5 charging report, 6 exposure control (`frame.camera.auto`, which
+Halo's firmware does not have yet), 7 picture controls (`frame.camera.mpix`).
+`notice` kinds: 1 photo failed, 2 microphone lost, 3 program stopped, 4 speaker
+failed, 5 lens did not wake, 6 drawing failed, 7 camera control failed.
+
+The exposure codes are the SDK examples' (`exposure_wb_frame_app.lua`): the kit
+program hands them to the SDK's `camera.lua`. Picture controls are
+`frame.camera.mpix.cid` 0 `BLACK_LEVEL`, 1 `GAMMA_LEVEL`, 2 `RED_BALANCE`,
+3 `BLUE_BALANCE`, 4 `JPEG_QUALITY` (`CameraControl`).
 
 ### Drawing (`draw`, 0x87)
 
@@ -152,7 +174,11 @@ Every public BrilliantKit type. "Kit" means brilliant_sdk has no counterpart.
 | `TextLayout`, `RectangularTextLayout`, `CircularTextLayout` (`get_line_layout`) | `TextLayout` (protocol), `RectangularTextLayout`, `CircularTextLayout` (`lineLayout(lineY:lineHeight:)`); `TextAlign` |
 | `TxTextPage` (`measure_next_page`, `rasterize_next_page`, `has_more_text`), `PageData` (`rasterize`, `pack`, `to_png_bytes`) | `TxTextPage` (`measureNextPage()`, `rasterizeNextPage()`, `hasMoreText`), `PageData` (`rasterize()`, `pack()`, `pngData()`, `lineOffsets`) |
 | `lz4.frame` (a dependency) | `LZ4` (`compressFrame(_:)`, `decompressFrame(_:)`) |
-| `RxIMU`, exposure and metering messages | not yet (0.13.0) |
+| `RxIMU`, `IMUData`, `IMURawData`, `SensorBuffer` | `RxIMU`, `IMUData`, `IMURawData`, `Vector3` |
+| `heading`: `basic_heading`, `tilt_compensated_heading`, `apply_declination`, `degrees_to_cardinal` | `Heading.basicHeading`, `tiltCompensatedHeading`, `applyDeclination`, `degreesToCardinal` |
+| `calibration`: `MagCalibration` (`apply`, `heading`, `save`, `load`), `HALO_DEFAULT_ALIGNMENT`, `fit_hard_iron`, `solve_heading_offset`, `compute_calibration` | `MagCalibration` (same JSON file), `haloDefaultAlignment`, `fitHardIron`, `solveHeadingOffset`, `computeCalibration` |
+| `TxAutoExpSettings`, `TxManualExpSettings` | `TxAutoExpSettings`, `TxManualExpSettings` |
+| `RxAutoExpResult`, `RxMeteringData` | `RxAutoExpResult` → `AutoExpResult`, `RxMeteringData` → `MeteringData` |
 
 ### Audio
 
@@ -176,6 +202,7 @@ Every public BrilliantKit type. "Kit" means brilliant_sdk has no counterpart.
 | `LensLayout`, `LensRow`, `LensColor` | Text rows for the lens. |
 | `FrameBitmap`, `HUDRenderer`, `HUDMicState`, `HUDCameraState` | 1-bit bitmaps (`displayBitmap`, Halo and Frame). |
 | `LensDrawing`, `LensPoint`, `LensFont` | Drawing on Halo's lens: `draw(_:)`, `showSprite`, `showTextPage`, `setBrightness`, `brightness()`. |
+| `CameraControl`, `CameraStats` | Halo's picture controls: `setCameraControl`, `cameraStats()`. Motion: `startIMU`, `stopIMU`, `onIMU`; taps: `onTap`, `onDoubleTap`, `onTripleTap`. |
 | `GlassesStatus`, `GlassesStatusPill`, `GlassesStatusSection` | SwiftUI status and pairing views. |
 | `GlassesFile` | An entry from `listFiles`. |
 

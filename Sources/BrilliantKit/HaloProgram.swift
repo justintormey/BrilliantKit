@@ -7,7 +7,7 @@ struct HaloProgram {
     static let module = "halo_app"
     static let stampFilename = "halo_app.id"
     /// The SDK libraries `halo_app.lua` requires, uploaded as `<name>.min.lua`.
-    static let libraries = ["data", "camera"]
+    static let libraries = ["data", "camera", "imu"]
 
     struct File: Equatable {
         let name: String

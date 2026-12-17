@@ -13,7 +13,7 @@ final class FakeTransport: GlassesTransport {
     var links = true
     var storedStamp: String?
     var linked = false
-    var ready: [UInt8] = [0x01, 0x90, 4, 0x00] + Array("0.8.33".utf8)
+    var ready: [UInt8] = [0x01, 0x90, kitProtocolVersion, 0x00] + Array("0.8.33".utf8)
     /// data.lua's answer to each message packet: 0 taken, 1 failed, nil none.
     var ackStatus: UInt8? = 0
     /// Errors for the next writes, in order; nil lets that write through.
@@ -235,7 +235,7 @@ final class GlassesManagerTests: XCTestCase {
 
     func testCapabilitiesComeWithTheProgram() async {
         fake.inRange = [a]
-        fake.ready = [0x01, 0x90, 4, 0x3F] + Array("0.8.35".utf8)
+        fake.ready = [0x01, 0x90, kitProtocolVersion, 0x3F] + Array("0.8.35".utf8)
         let manager = manager()
         await manager.connectAndPrepare()
         XCTAssertEqual(manager.connectionState, .ready)
@@ -244,7 +244,7 @@ final class GlassesManagerTests: XCTestCase {
         fake.drop()
         XCTAssertEqual(manager.capabilities, [])
 
-        fake.ready = [0x01, 0x90, 4, 0x02] + Array("0.8.34".utf8)
+        fake.ready = [0x01, 0x90, kitProtocolVersion, 0x02] + Array("0.8.34".utf8)
         await until { manager.connectionState == .ready }
         XCTAssertEqual(manager.capabilities, .echoCancelling)
         XCTAssertEqual(manager.firmwareVersion, "0.8.34")
@@ -315,7 +315,7 @@ final class GlassesManagerTests: XCTestCase {
 
     func testCurrentFirmwareGivesNoAdvice() async {
         fake.inRange = [a]
-        fake.ready = [0x01, 0x90, 4, 0x3F] + Array("0.8.35".utf8)
+        fake.ready = [0x01, 0x90, kitProtocolVersion, 0x3F] + Array("0.8.35".utf8)
         let manager = manager()
         await manager.connectAndPrepare()
         XCTAssertEqual(manager.connectionState, .ready)
@@ -662,7 +662,7 @@ final class GlassesManagerTests: XCTestCase {
 
         // Not speaking: a drop says nothing.
         failure = nil
-        fake.ready = [0x01, 0x90, 4, 0x00] + Array("0.8.33".utf8)
+        fake.ready = [0x01, 0x90, kitProtocolVersion, 0x00] + Array("0.8.33".utf8)
         await until { manager.connectionState == .ready }
         try await manager.speaker.arm(.init())
         fake.drop()
@@ -864,7 +864,7 @@ final class GlassesManagerTests: XCTestCase {
     /// Glasses that can sleep, with echo cancelling (caps 0x3F).
     private func sleepy() async -> BrilliantManager {
         fake.inRange = [a]
-        fake.ready = [0x01, 0x90, 4, 0x3F] + Array("0.8.35".utf8)
+        fake.ready = [0x01, 0x90, kitProtocolVersion, 0x3F] + Array("0.8.35".utf8)
         let manager = manager()
         manager.standbyTimeout = .milliseconds(300)
         manager.wakeTimeout = .milliseconds(150)
@@ -900,7 +900,7 @@ final class GlassesManagerTests: XCTestCase {
 
     func testNoChargingStateFromFirmwareThatCannotTell() async {
         fake.inRange = [a]
-        fake.ready = [0x01, 0x90, 4, 0x1F] + Array("0.8.34".utf8)   // no charging report
+        fake.ready = [0x01, 0x90, kitProtocolVersion, 0x1F] + Array("0.8.34".utf8)   // no charging report
         let manager = manager()
         await manager.connectAndPrepare()
         fake.reply([1, 0x0c, 55, 0])
@@ -939,7 +939,7 @@ final class GlassesManagerTests: XCTestCase {
 
         // Clamped to 5-255 s; no echo cancelling means a PCM wake microphone.
         fake.drop()
-        fake.ready = [0x01, 0x90, 4, 0x08] + Array("0.8.35".utf8)
+        fake.ready = [0x01, 0x90, kitProtocolVersion, 0x08] + Array("0.8.35".utf8)
         await until { manager.connectionState == .ready }
         manager.standbyPolicy = HaloStandbyPolicy(idleAfter: .seconds(1), soundWake: false, listenOnWake: true)
         await until { self.fake.payloads(of: 0x85).last == [0x02, 16, 0, 0, 5] }
@@ -1137,7 +1137,7 @@ final class GlassesManagerTests: XCTestCase {
 
     func testPanSetBeforeConnectingIsSentAfterReady() async {
         fake.inRange = [a]
-        fake.ready = [0x01, 0x90, 4, 0x3F] + Array("0.8.35".utf8)
+        fake.ready = [0x01, 0x90, kitProtocolVersion, 0x3F] + Array("0.8.35".utf8)
         let manager = manager()
         manager.panDebounce = .milliseconds(20)
         manager.displayPan = HaloPan(x: -7, y: 12)
@@ -1150,7 +1150,7 @@ final class GlassesManagerTests: XCTestCase {
 
     func testNoPanWithoutTheCapability() async {
         fake.inRange = [a]
-        fake.ready = [0x01, 0x90, 4, 0x2F] + Array("0.8.33".utf8)   // everything but pan
+        fake.ready = [0x01, 0x90, kitProtocolVersion, 0x2F] + Array("0.8.33".utf8)   // everything but pan
         let manager = manager()
         manager.panDebounce = .milliseconds(20)
         await manager.connectAndPrepare()
