@@ -94,7 +94,7 @@ public final class RxClick {
     public func attach(_ msg: BrilliantMsg) -> AsyncStream<ClickType> {
         let (stream, continuation) = AsyncStream.makeStream(of: ClickType.self)
         self.continuation = continuation
-        msg.registerDataResponseHandler(self, codes: [clickFlag]) { [weak self] in self?.handleData($0) }
+        msg.registerDataResponseHandler(self, codes: [clickFlag]) { self.handleData($0) }
         return stream
     }
 
@@ -132,7 +132,7 @@ public final class RxTap {
         self.continuation = continuation
         lastTap = nil
         count = 0
-        msg.registerDataResponseHandler(self, codes: [tapFlag]) { [weak self] in self?.handleData($0) }
+        msg.registerDataResponseHandler(self, codes: [tapFlag]) { self.handleData($0) }
         return stream
     }
 
@@ -187,7 +187,7 @@ public final class RxAudio {
         let (stream, continuation) = AsyncStream.makeStream(of: Data?.self)
         self.continuation = continuation
         buffer = Data()
-        msg.registerDataResponseHandler(self, codes: [nonFinalChunkFlag, finalChunkFlag]) { [weak self] in self?.handleData($0) }
+        msg.registerDataResponseHandler(self, codes: [nonFinalChunkFlag, finalChunkFlag]) { self.handleData($0) }
         return stream
     }
 
@@ -264,7 +264,7 @@ public final class RxPhoto {
         let (stream, continuation) = AsyncStream.makeStream(of: Data.self)
         self.continuation = continuation
         image = Data()
-        msg.registerDataResponseHandler(self, codes: [nonFinalChunkFlag, finalChunkFlag]) { [weak self] in self?.handleData($0) }
+        msg.registerDataResponseHandler(self, codes: [nonFinalChunkFlag, finalChunkFlag]) { self.handleData($0) }
         return stream
     }
 

@@ -17,7 +17,7 @@ final class GlassesSystemTests: XCTestCase {
     }
 
     func testNotificationEventParses() throws {
-        let note = try XCTUnwrap(GlassesNotification.parse(Data([1, 0, 0, 1, 2, 4, 3, 2 | 8, 5])))
+        let note = try XCTUnwrap(GlassesNotification.parse(Data([1, 0, 0, 1, 2, 4, 3, 10, 5] as [UInt8])))
         XCTAssertEqual(note.uid, 258)
         XCTAssertEqual(note.event, .modified)
         XCTAssertEqual(note.category, .social)

@@ -35,3 +35,5 @@ jobs:
         run: xcodebuild build-for-testing -scheme BrilliantKit-Package -destination 'generic/platform=iOS Simulator' -quiet
       - name: Build for macOS
         run: swift build --build-tests
+      - name: Build the examples
+        run: swift build --package-path Examples

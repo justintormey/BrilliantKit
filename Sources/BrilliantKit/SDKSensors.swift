@@ -112,7 +112,7 @@ public final class RxIMU {
     public func attach(_ msg: BrilliantMsg) -> AsyncStream<IMUData> {
         let (stream, continuation) = AsyncStream<IMUData>.makeStream()
         self.continuation = continuation
-        msg.registerDataResponseHandler(self, codes: [imuFlag]) { [weak self] in self?.handleData($0) }
+        msg.registerDataResponseHandler(self, codes: [imuFlag]) { self.handleData($0) }
         return stream
     }
 
@@ -498,7 +498,7 @@ public final class RxAutoExpResult {
     public func attach(_ msg: BrilliantMsg) -> AsyncStream<AutoExpResult> {
         let (stream, continuation) = AsyncStream<AutoExpResult>.makeStream()
         self.continuation = continuation
-        msg.registerDataResponseHandler(self, codes: [msgCode]) { [weak self] in self?.handleData($0) }
+        msg.registerDataResponseHandler(self, codes: [msgCode]) { self.handleData($0) }
         return stream
     }
 
@@ -523,7 +523,7 @@ public final class RxMeteringData {
     public func attach(_ msg: BrilliantMsg) -> AsyncStream<MeteringData> {
         let (stream, continuation) = AsyncStream<MeteringData>.makeStream()
         self.continuation = continuation
-        msg.registerDataResponseHandler(self, codes: [msgCode]) { [weak self] in self?.handleData($0) }
+        msg.registerDataResponseHandler(self, codes: [msgCode]) { self.handleData($0) }
         return stream
     }
 

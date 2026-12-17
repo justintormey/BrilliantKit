@@ -328,16 +328,18 @@ final class FirmwareUpdateTests: XCTestCase {
             let stored = deflate ? try (content as NSData).compressed(using: .zlib) as Data : content
             let crc = FrameDFU.le32(Int(CRC32.checksum(content)))
             let offset = out.count
-            let common = le16(20) + le16(0) + le16(deflate ? 8 : 0) + le16(0) + le16(0) + crc
-                + FrameDFU.le32(stored.count) + FrameDFU.le32(content.count) + le16(name.utf8.count) + le16(0)
-            out += FrameDFU.le32(0x0403_4B50) + common + Data(name.utf8) + stored
-            directory += FrameDFU.le32(0x0201_4B50) + le16(20) + common + le16(0) + le16(0) + le16(0)
-                + FrameDFU.le32(0) + FrameDFU.le32(offset) + Data(name.utf8)
+            // Built piece by piece: one long + chain is too slow for some compilers to type-check.
+            var common = le16(20)
+            for part in [le16(0), le16(deflate ? 8 : 0), le16(0), le16(0), crc, FrameDFU.le32(stored.count),
+                         FrameDFU.le32(content.count), le16(name.utf8.count), le16(0)] { common.append(part) }
+            for part in [FrameDFU.le32(0x0403_4B50), common, Data(name.utf8), stored] { out.append(part) }
+            for part in [FrameDFU.le32(0x0201_4B50), le16(20), common, le16(0), le16(0), le16(0),
+                         FrameDFU.le32(0), FrameDFU.le32(offset), Data(name.utf8)] { directory.append(part) }
         }
         let start = out.count
         out += directory
-        out += FrameDFU.le32(0x0605_4B50) + le16(0) + le16(0) + le16(files.count) + le16(files.count)
-            + FrameDFU.le32(directory.count) + FrameDFU.le32(start) + le16(0)
+        for part in [FrameDFU.le32(0x0605_4B50), le16(0), le16(0), le16(files.count), le16(files.count),
+                     FrameDFU.le32(directory.count), FrameDFU.le32(start), le16(0)] { out.append(part) }
         return out
     }
 }

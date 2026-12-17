@@ -2,6 +2,15 @@
 
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [0.17.0] - 2026-12-17
+
+The SDK's examples in Swift, and a fix that makes the receivers safe to use the way the SDK does. This finishes the brilliant_sdk parity work.
+
+- **Examples:** a new `Examples/` package, a Mac command-line tool that ports 35 of brilliant_sdk's 55 Python examples to Swift with their own Lua apps and pictures. `--emulator PORT` runs one on the virtual Halo; `Examples/run-all.sh` runs all 34 that the virtual Halo can. `Examples/README.md` maps every SDK example to its port, or says why there is none.
+- **Fix:** `RxPhoto`, `RxAudio`, `RxTap`, `RxIMU` and the other receivers stayed alive only while the app held them, so `try RxPhoto().attach(msg)` on its own line never delivered a photo. `BrilliantMsg` now holds a receiver until `detach`, as the SDK does.
+- **Fix:** two test expressions too slow for CI's compiler to type-check, which failed the 0.14.0 to 0.16.0 Swift builds there.
+- CI also builds the examples.
+
 ## [0.16.0] - 2026-12-17
 
 macOS. Nothing that worked on iOS changes.

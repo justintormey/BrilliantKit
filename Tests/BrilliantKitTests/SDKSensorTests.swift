@@ -176,3 +176,27 @@ final class SDKSensorTests: XCTestCase {
         XCTAssertLessThan(info.dipStdAfterDeg, 1)
     }
 }
+
+/// A receiver nobody keeps still delivers: the message registry holds it until
+/// `detach`, as brilliant_sdk's handler dict holds the bound method.
+@MainActor
+final class ReceiverLifetimeTests: XCTestCase {
+    func testAnUnheldReceiverStillDelivers() async throws {
+        let msg = BrilliantMsg(ble: BrilliantBle(transport: FakeTransport()))
+        let photos = try RxPhoto(upright: false).attach(msg)
+        let audio = RxAudio().attach(msg)
+        for observer in msg.ble.dataObservers {
+            observer(Data([0x07, 1, 2])); observer(Data([0x08, 3]))
+            observer(Data([0x05, 9, 8])); observer(Data([0x06]))
+        }
+        // A freed receiver never yields, so wait with a timeout rather than forever.
+        let photo = expectation(description: "photo"), clip = expectation(description: "clip")
+        Task {
+            for await picture in photos { XCTAssertEqual(picture, Data([1, 2, 3])); photo.fulfill(); break }
+        }
+        Task {
+            for await samples in audio { XCTAssertEqual(samples, Data([9, 8])); clip.fulfill(); break }
+        }
+        await fulfillment(of: [photo, clip], timeout: 2)
+    }
+}
