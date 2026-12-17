@@ -13,8 +13,13 @@ let package = Package(
         ),
         // Optional: spoken conversations with Google's Gemini Live through the glasses.
         .library(
-            name: "BrilliantKitGemini",
-            targets: ["BrilliantKitGemini"]
+            name: "BrilliantGemini",
+            targets: ["BrilliantGemini"]
+        ),
+        // Optional: spoken conversations with an ElevenLabs agent through the glasses.
+        .library(
+            name: "BrilliantElevenLabs",
+            targets: ["BrilliantElevenLabs"]
         )
     ],
     targets: [
@@ -36,14 +41,27 @@ let package = Package(
             path: "Sources/BrilliantKit",
             resources: [.copy("Resources/halo_app.lua")]
         ),
+        // Internal, not a product: the glasses side of a spoken conversation that every
+        // voice service shares (reply routing, the iPhone's audio, the lens, the
+        // microphone, photos). Its API is `package` access, so apps never see it.
         .target(
-            name: "BrilliantKitGemini",
+            name: "BrilliantVoiceCore",
             dependencies: ["BrilliantKit"],
-            path: "Sources/BrilliantKitGemini"
+            path: "Sources/BrilliantVoiceCore"
+        ),
+        .target(
+            name: "BrilliantGemini",
+            dependencies: ["BrilliantKit", "BrilliantVoiceCore"],
+            path: "Sources/BrilliantGemini"
+        ),
+        .target(
+            name: "BrilliantElevenLabs",
+            dependencies: ["BrilliantKit", "BrilliantVoiceCore"],
+            path: "Sources/BrilliantElevenLabs"
         ),
         .testTarget(
             name: "BrilliantKitTests",
-            dependencies: ["BrilliantKit", "BrilliantKitGemini", "CLC3"],
+            dependencies: ["BrilliantKit", "BrilliantVoiceCore", "BrilliantGemini", "BrilliantElevenLabs", "CLC3"],
             path: "Tests/BrilliantKitTests"
         )
     ]

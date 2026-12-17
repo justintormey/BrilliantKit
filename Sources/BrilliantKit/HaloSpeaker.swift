@@ -34,7 +34,7 @@ public struct HaloSpeakerStats: Sendable, Equatable {
 /// 10 ms timer that keeps about 100 ms ahead of what the glasses play
 /// (`SpeakerPacer`). Owned by `BrilliantManager` as `speaker`.
 ///
-/// It is `@MainActor`. `VoiceSession` opens and closes the stream, and sets
+/// It is `@MainActor`. `GeminiSession` opens and closes the stream, and sets
 /// `onDrained` and `onFailed` while a conversation plays replies on the glasses
 /// (`end` sets them to nil).
 @MainActor
@@ -225,7 +225,20 @@ public final class HaloSpeaker {
     /// Queues 24 kHz mono 16-bit PCM from Gemini. Ignored unless armed.
     public func play(_ pcm24k: Data) {
         guard isArmed else { return }
-        let samples = resampler.convert(pcm24k)
+        enqueueSpeech(resampler.convert(pcm24k))
+    }
+
+    /// Queues 16 kHz mono 16-bit PCM, the rate the glasses' LC3 stream takes, so it
+    /// goes out unresampled (a voice service that speaks at 16 kHz). Ignored unless armed.
+    package func play(pcm16k: Data) {
+        guard isArmed else { return }
+        let samples = pcm16k.withUnsafeBytes { raw in
+            (0..<pcm16k.count / 2).map { Int16(littleEndian: raw.loadUnaligned(fromByteOffset: $0 * 2, as: Int16.self)) }
+        }
+        enqueueSpeech(samples)
+    }
+
+    private func enqueueSpeech(_ samples: [Int16]) {
         guard !samples.isEmpty else { return }
         if !pacer.isTransmitting {
             // 200 ms of lead-in, so the first word is not clipped.

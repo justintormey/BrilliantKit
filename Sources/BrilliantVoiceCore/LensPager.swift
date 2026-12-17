@@ -3,7 +3,7 @@ import Foundation
 
 /// Reveals a reply on the lens at a pace people can read.
 ///
-/// Gemini sends the words faster than it speaks them, so showing them as they
+/// A voice service sends the words faster than it speaks them, so showing them as they
 /// arrive would race past the voice and drop most of a long answer.
 struct LensPager {
     var wordsPerSecond = 3.0

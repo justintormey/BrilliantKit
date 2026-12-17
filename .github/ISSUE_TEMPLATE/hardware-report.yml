@@ -32,7 +32,7 @@ body:
     id: kit
     attributes:
       label: BrilliantKit version, or Athena version
-      placeholder: "BrilliantKit 0.9.0"
+      placeholder: "BrilliantKit 0.10.0"
     validations:
       required: true
   - type: input

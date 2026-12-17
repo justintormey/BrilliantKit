@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Tests the glasses program, then the Swift code against a virtual Halo and a
-# stand-in Gemini. Needs Python 3.10 or newer. Usage: run.sh [simulator id]
+# Tests the glasses program and the stand-ins, then the Swift code against a
+# virtual Halo, a stand-in Gemini and a stand-in ElevenLabs. Needs Python 3.10 or newer. Usage: run.sh [simulator id]
 set -euo pipefail
 cd "$(dirname "$0")"
 VENV="${HALO_VENV:-.venv}"
@@ -16,9 +16,10 @@ SIM="${1:-$(xcrun simctl list devices available | grep -E '^ +iPhone' | tail -1 
 "$VENV/bin/python" bridge.py 18765 & A=$!
 "$VENV/bin/python" bridge.py 18766 & B=$!
 "$VENV/bin/python" fake_gemini.py 18770 & C=$!
-trap 'kill $A $B $C 2>/dev/null' EXIT
+"$VENV/bin/python" fake_elevenlabs.py 18780 & D=$!
+trap 'kill $A $B $C $D 2>/dev/null' EXIT
 sleep 3
-for job in $A $B $C; do
+for job in $A $B $C $D; do
     kill -0 $job 2>/dev/null || { echo "A stand-in server did not start. Is its port taken?"; exit 1; }
 done
 

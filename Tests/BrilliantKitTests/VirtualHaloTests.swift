@@ -1,15 +1,15 @@
 import Network
 import XCTest
 @testable import BrilliantKit
-@testable import BrilliantKitGemini
+@testable import BrilliantGemini
 
 /// The real Swift code and the real `halo_app.lua`, joined by
 /// `Tools/halo-emulator/run.sh`. Skipped when that is not running.
 @MainActor
 final class VirtualHaloTests: XCTestCase {
     private var manager: BrilliantManager!
-    private var session: VoiceSession!
-    private var ended: [VoiceSessionEnd] = []
+    private var session: GeminiSession!
+    private var ended: [GeminiSessionEnd] = []
     private var photos: [Data] = []
 
     private func control(_ port: UInt16, _ command: [String: Any]) async throws -> [String: Any] {
@@ -69,7 +69,7 @@ final class VirtualHaloTests: XCTestCase {
             transport: EmulatorTransport(ports: [18765, 18766])
         )
         manager.settleTime = .milliseconds(200)
-        session = VoiceSession()
+        session = GeminiSession()
         session.gemini.endpoint = URL(string: "ws://127.0.0.1:18770")!
         session.onEnd = { [unowned self] in ended.append($0) }
         session.onPhoto = { [unowned self] in photos.append($0) }
@@ -89,7 +89,7 @@ final class VirtualHaloTests: XCTestCase {
     }
 
     private func startTalking(voice: Bool = true, silence: TimeInterval = 60) async throws {
-        try await session.start(config: VoiceSessionConfig(
+        try await session.start(config: GeminiSessionConfig(
             apiKey: "test", systemInstruction: "test", glasses: manager, speaksReplies: voice, silenceLimit: silence
         ))
         XCTAssertTrue(session.isConnected)
@@ -229,7 +229,7 @@ final class VirtualHaloTests: XCTestCase {
 
         var shown: [String] = []
         session.onSearchSuggestions = { shown.append($0) }
-        try await session.start(config: VoiceSessionConfig(
+        try await session.start(config: GeminiSessionConfig(
             apiKey: "test", systemInstruction: "test", glasses: manager, searchesWeb: true
         ))
         let after = try await offered()
@@ -390,6 +390,35 @@ final class VirtualHaloTests: XCTestCase {
         let heard = (energy / Double(bytes / 2)).squareRoot()
         let said = (sound.pcm.reduce(0.0) { $0 + Double($1) * Double($1) } / Double(sound.pcm.count)).squareRoot()
         XCTAssertEqual(20 * log10(heard / said), 0, accuracy: 3, "heard \(heard) RMS, said \(said)")
+    }
+
+    /// The conversation asks for 16 kHz LC3 with the echo canceller; afterwards the
+    /// app's own microphone settings are back, so its next `setMicrophoneEnabled`
+    /// gets what it asked for and not the conversation's.
+    func testEndingPutsTheAppsMicrophoneSettingsBack() async throws {
+        await connect()
+        manager.haloMicrophoneRate = 8000
+        manager.haloMicrophoneCodec = .pcm
+        manager.haloMicrophoneEchoCancelling = false
+        try await startTalking()
+        XCTAssertEqual(manager.haloMicrophoneCodec, .lc3, "the conversation's own settings")
+        XCTAssertTrue(manager.haloMicrophoneEchoCancelling)
+        XCTAssertEqual(manager.haloMicrophoneRate, 16000)
+        await session.end()
+
+        XCTAssertEqual(manager.haloMicrophoneRate, 8000)
+        XCTAssertEqual(manager.haloMicrophoneCodec, .pcm)
+        XCTAssertFalse(manager.haloMicrophoneEchoCancelling)
+        XCTAssertFalse(manager.haloMicrophoneQuiet)
+        XCTAssertEqual(manager.microphoneRate, 8000)
+        // The conversation's microphone has to be off first, or "on" below is still that one.
+        try await until("the conversation's microphone off") { (try await self.halo(["state": true])["mic"] as? Bool) == false }
+        try await manager.setMicrophoneEnabled(true)
+        try await until("the app's microphone on") { (try await self.halo(["state": true])["mic"] as? Bool) == true }
+        let mic = try await halo(["state": true])
+        XCTAssertEqual(mic["encoder"] as? String, "pcm")
+        XCTAssertEqual(mic["aec"] as? Bool, false)
+        try await manager.setMicrophoneEnabled(false)
     }
 
     // MARK: Replies on the glasses' speaker
@@ -563,7 +592,7 @@ final class VirtualHaloTests: XCTestCase {
         let before = try await gemini(["log": true])["audio_bytes"] as? Int ?? 0
         _ = try await halo(["mic": try lc3Sound(frames: 100).lc3.base64EncodedString()])   // said straight after the wake
         try await Task.sleep(for: .milliseconds(500))
-        try await session.start(config: VoiceSessionConfig(
+        try await session.start(config: GeminiSessionConfig(
             apiKey: "test", systemInstruction: "test", glasses: manager, endsWithoutSpeechAfter: 30
         ))
         try await until("the words said after the wake reached Gemini") {
@@ -574,9 +603,27 @@ final class VirtualHaloTests: XCTestCase {
         XCTAssertEqual(mic, ["mic_start"], "the conversation kept the microphone the wake started")
     }
 
+    func testNoGlassesUsesTheIPhone() async throws {
+        // Glasses configured but not connected.
+        do {
+            try await session.start(config: GeminiSessionConfig(apiKey: "test", systemInstruction: "test", glasses: manager))
+        } catch GeminiSessionError.microphonePermissionDenied {
+            // xctest on the simulator cannot be given the microphone. That it asked for
+            // the iPhone's, and touched neither the glasses nor Gemini, is the check.
+            XCTAssertFalse(session.isActive)
+            XCTAssertFalse(session.usesGlasses)
+            let setups = try await gemini(["log": true])["setups"] as? [Any]
+            XCTAssertEqual(setups?.count, 0)
+            return
+        }
+        XCTAssertTrue(session.isConnected)
+        XCTAssertFalse(session.usesGlasses)
+        XCTAssertFalse(session.playsRepliesOnGlasses)
+    }
+
     func testNoSpeechEndsQuietly() async throws {
         await connect()
-        try await session.start(config: VoiceSessionConfig(
+        try await session.start(config: GeminiSessionConfig(
             apiKey: "test", systemInstruction: "test", glasses: manager, endsWithoutSpeechAfter: 1
         ))
         try await until("ended", seconds: 5) { self.ended == [.noSpeech] }

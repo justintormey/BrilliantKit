@@ -33,7 +33,7 @@ public enum HaloPowerState: Sendable {
 /// app suspended.
 ///
 /// It is paused while `BrilliantManager.keepsAwake` is true, which a running
-/// `VoiceSession` sets. Only Halo firmware with `HaloCapabilities.standby` uses it.
+/// `GeminiSession` sets. Only Halo firmware with `HaloCapabilities.standby` uses it.
 public struct HaloStandbyPolicy: Sendable, Equatable {
     /// Standby after this long with nothing going on (5 to 255 seconds).
     public var idleAfter: Duration

@@ -1,7 +1,7 @@
 import BrilliantKit
 import AVFoundation
 
-/// Plays Gemini's 24 kHz voice and, without glasses, records the iPhone's mic.
+/// Plays a reply's 24 kHz voice and, without glasses, records the iPhone's mic.
 @MainActor
 final class SessionAudio {
     /// 16 kHz PCM from the iPhone's microphone.
@@ -72,10 +72,10 @@ final class SessionAudio {
         if usesMicrophone, !hasTap {
             let input = engine.inputNode
             let inputFormat = input.outputFormat(forBus: 0)
-            guard inputFormat.sampleRate > 0 else { throw VoiceSessionError.microphoneUnavailable }
+            guard inputFormat.sampleRate > 0 else { throw ConversationError.microphoneUnavailable }
             input.installTap(onBus: 0, bufferSize: 2048, format: inputFormat) { @Sendable [weak self] buffer, _ in
                 // Runs on the audio thread, so convert here and hop over.
-                let pcm = VoiceSession.makePCM16(from: buffer)
+                let pcm = SessionAudio.makePCM16(from: buffer)
                 guard !pcm.isEmpty else { return }
                 Task { @MainActor in self?.onMicrophone?(pcm) }
             }
@@ -192,5 +192,22 @@ final class SessionAudio {
     /// Whether the glasses' microphones would hear the reply.
     var isLoud: Bool {
         AVAudioSession.sharedInstance().currentRoute.outputs.contains { $0.portType == .builtInSpeaker }
+    }
+
+    /// 16 kHz PCM16 from the iPhone's microphone. Runs on the audio thread.
+    nonisolated static func makePCM16(from buffer: AVAudioPCMBuffer) -> Data {
+        let frames = Int(buffer.frameLength)
+        let rate = buffer.format.sampleRate
+        guard rate > 0, let samples = buffer.floatChannelData?[0] else { return Data() }
+        let step = rate / 16000
+        let count = Int(Double(frames) / step)
+        var data = Data(capacity: count * 2)
+        for i in 0..<count {
+            let index = Int(Double(i) * step)
+            guard index < frames else { break }
+            let sample = Int16(max(-1, min(1, samples[index])) * 32767)
+            withUnsafeBytes(of: sample.littleEndian) { data.append(contentsOf: $0) }
+        }
+        return data
     }
 }

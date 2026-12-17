@@ -1,6 +1,6 @@
 import XCTest
 @testable import BrilliantKit
-@testable import BrilliantKitGemini
+@testable import BrilliantGemini
 
 @MainActor
 final class GeminiKeyTests: XCTestCase {

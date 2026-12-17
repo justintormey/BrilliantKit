@@ -2,6 +2,17 @@
 
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [0.10.0] - 2026-12-16
+
+**Breaking:** each live voice service is its own product, with its own types and only the features that service has. There is no shared conversation interface.
+
+- **Renamed.** Product `BrilliantKitGemini` becomes `BrilliantGemini`. `VoiceSession`, `VoiceSessionConfig`, `VoiceSessionEnd`, `VoiceSessionError` and `ReplyOutput` become `GeminiSession`, `GeminiSessionConfig`, `GeminiSessionEnd`, `GeminiSessionError` and `GeminiReplyOutput`. Before: `import BrilliantKitGemini` and `VoiceSession()`. After: `import BrilliantGemini` and `GeminiSession()`. Nothing else in the Gemini API changes.
+- **New product `BrilliantElevenLabs`:** `ElevenLabsSession` holds a spoken conversation with an ElevenLabs agent through the glasses or the iPhone, with the same glasses behaviour as Gemini: reply on the lens and the glasses' speaker, Hush, barge-in, photos through a `look` tool, reconnects. Its own settings: your own agent or one the kit makes (sign-in on, voice recording off, short retention), voice, LLM, first message, language, client tools (`ElevenLabsTool`, answered with `answerTool`). The key goes only in a header, never in a URL, log or error.
+- **Fix:** when a conversation ends, the glasses' microphone rate, codec and echo cancelling go back to what the app had set. They used to keep the conversation's values.
+- ElevenLabs reply sound (16 kHz) goes to the glasses' speaker without converting to 24 kHz and back.
+- If ElevenLabs refuses a conversation (close code 1008), it ends with ElevenLabs' reason instead of reconnecting.
+- Tests: `fake_elevenlabs.py`, a stand-in ElevenLabs, and the glasses tests run against both stand-ins. `run.sh` now also needs port 18780. A live test (`ElevenLabsLiveTests`) talks to the real service through the virtual Halo when given a key.
+
 ## [0.9.0] - 2026-12-16
 
 **Breaking:** Gemini is now a separate, optional product. The glasses code stays in `BrilliantKit`; `VoiceSession`, `VoiceSessionConfig`, `GeminiRealtimeClient` and the other conversation types move to `BrilliantKitGemini`. Apps that use them add the `BrilliantKitGemini` product to their target and `import BrilliantKitGemini`. Nothing else changes, and apps that only drive the glasses no longer carry the Gemini code.

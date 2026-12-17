@@ -44,13 +44,13 @@ Measured against the real service on 2026-12-04, with `gemini-4-live`:
 
 ## Sound
 
-`haloMicrophoneRate` defaults to 8000 for apps that convert the sound themselves. `VoiceSession` asks for 16000, which is what Gemini takes.
+`haloMicrophoneRate` defaults to 8000 for apps that convert the sound themselves. `GeminiSession` asks for 16000, which is what Gemini takes, and puts the app's own `haloMicrophoneRate`, `haloMicrophoneCodec` and `haloMicrophoneEchoCancelling` back when the conversation ends.
 
-`haloMicrophoneCodec` defaults to PCM. With `.lc3` the glasses send 16 kHz LC3 (10 ms frames, 32 kbps, 40 bytes a frame) as `[0x11][sequence][whole frames]`, an eighth of the PCM bytes, and the kit decodes it back to 16 kHz PCM before `onAudioData`. A gap in the sequence is filled with up to 300 ms of the codec's concealment. `VoiceSession` uses LC3 with the echo canceller on when the glasses' READY message reports one (capabilities bit 1), and PCM otherwise.
+`haloMicrophoneCodec` defaults to PCM. With `.lc3` the glasses send 16 kHz LC3 (10 ms frames, 32 kbps, 40 bytes a frame) as `[0x11][sequence][whole frames]`, an eighth of the PCM bytes, and the kit decodes it back to 16 kHz PCM before `onAudioData`. A gap in the sequence is filled with up to 300 ms of the codec's concealment. `GeminiSession` uses LC3 with the echo canceller on when the glasses' READY message reports one (capabilities bit 1), and PCM otherwise.
 
 ## Replies on the glasses
 
-With `VoiceSessionConfig.replyOutput = .automatic` (the default), replies play from Halo's own speaker when the glasses report a speaker and an echo canceller (capabilities bits 0 and 1); otherwise, or when the speaker fails, they play on the iPhone.
+With `GeminiSessionConfig.replyOutput = .automatic` (the default), replies play from Halo's own speaker when the glasses report a speaker and an echo canceller (capabilities bits 0 and 1); otherwise, or when the speaker fails, they play on the iPhone.
 
 - The speaker is opened once per conversation and closed at its end or at standby. Between replies the firmware plays silence, which keeps the echo canceller's reference steady.
 - Gemini's 24 kHz sound is resampled to 16 kHz with `AVAudioConverter` and encoded as LC3 (10 ms, 32 kbps, 40 bytes a frame).

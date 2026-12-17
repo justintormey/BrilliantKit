@@ -756,7 +756,7 @@ def test_mic_on_after_wake_keeps_it(tmp_path):
     h.emu.inject_button_single()
     assert until(lambda: h.emu._microphone._streaming)
     starts = h.emu._microphone.starts
-    h.send(message(MIC, bytes([1, 16, 1, 3 | 4])))  # the same microphone, as VoiceSession asks for it
+    h.send(message(MIC, bytes([1, 16, 1, 3 | 4])))  # the same microphone, as a voice session (GeminiSession) asks for it
     time.sleep(1.2)
     assert h.emu._microphone._streaming
     assert h.emu._microphone.starts == starts  # the running stream was kept, not restarted

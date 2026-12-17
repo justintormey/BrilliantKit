@@ -156,7 +156,7 @@ public struct BrilliantUUIDs: Sendable {
 /// dropped link is picked up again without being asked. Halo runs the kit's own
 /// `halo_app.lua`; Frame runs the scripts bundled in the app.
 ///
-/// Make one and share it across the app (settings, status pill, `VoiceSession`).
+/// Make one and share it across the app (settings, status pill, `GeminiSession`).
 /// It is `@MainActor` and `@Observable`: read its properties from SwiftUI, and
 /// every callback runs on the main actor.
 @MainActor
@@ -223,8 +223,8 @@ public final class BrilliantManager {
     /// Microphone sound as 16-bit little-endian mono PCM at `microphoneRate`,
     /// after `setMicrophoneEnabled(true)`. LC3 is decoded first.
     ///
-    /// `VoiceSession.start` replaces this while a conversation uses the glasses,
-    /// and `VoiceSession.end` sets it to nil. Set it again after a conversation
+    /// `GeminiSession.start` replaces this while a conversation uses the glasses,
+    /// and `GeminiSession.end` sets it to nil. Set it again after a conversation
     /// if your app needs it.
     public var onAudioData: ((Data) -> Void)?
     /// Every whole photo as JPEG, whether `takePhoto` or `capturePhoto` asked for it.
@@ -240,8 +240,8 @@ public final class BrilliantManager {
     /// The glasses stopped the microphone themselves, for example for a call.
     /// The text says why.
     ///
-    /// `VoiceSession.start` replaces this while a conversation uses the glasses
-    /// (it ends the conversation), and `VoiceSession.end` sets it to nil.
+    /// `GeminiSession.start` replaces this while a conversation uses the glasses
+    /// (it ends the conversation), and `GeminiSession.end` sets it to nil.
     public var onMicrophoneLost: ((String) -> Void)?
     /// A line of the manager's log, in plain words, for a debug screen.
     ///
@@ -819,7 +819,7 @@ public final class BrilliantManager {
 
     // MARK: - Power
 
-    /// The microphone the glasses start on waking: what `VoiceSession` asks for on
+    /// The microphone the glasses start on waking: what `GeminiSession` asks for on
     /// these glasses, so its later "on" keeps the running stream.
     private var wakeMicrophone: [UInt8] {
         capabilities.contains(.echoCancelling) ? [16, HaloMicrophoneCodec.lc3.rawValue, 0b11] : [16, 0, 0]

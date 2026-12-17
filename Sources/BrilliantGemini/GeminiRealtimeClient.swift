@@ -7,7 +7,7 @@ import Observation
 /// and `audio_data_extractor.dart` (BSD-3-Clause, see THIRD_PARTY_NOTICES.md).
 ///
 /// It is `@MainActor`, and every callback runs on the main actor. The client
-/// inside a `VoiceSession` (`VoiceSession.gemini`) has its callbacks set by the
+/// inside a `GeminiSession` (`GeminiSession.gemini`) has its callbacks set by the
 /// session: do not replace them.
 @MainActor
 @Observable

@@ -1,8 +1,10 @@
 // The README's code samples, so a change that breaks them fails to build.
 // Nothing here runs: it only has to compile. Keep it in step with README.md.
+//
+// It imports only what an app imports, with no @testable and no BrilliantVoiceCore,
+// so it also shows the public API alone is enough. Add no other import here.
 import BrilliantKit
-import BrilliantKitGemini
-@testable import BrilliantKitGemini
+import BrilliantGemini
 import SwiftUI
 import XCTest
 
@@ -30,7 +32,7 @@ private func glassesOnly() async throws {
 private struct TalkView: View {
     let apiKey: String                      // The user's own key, kept in the Keychain.
     @State private var glasses = BrilliantManager()
-    @State private var session = VoiceSession()
+    @State private var session = GeminiSession()
     @State private var message: String?
 
     var body: some View {
@@ -41,7 +43,7 @@ private struct TalkView: View {
             Button(session.isActive ? "End" : "Talk") {
                 if session.isActive { Task { await session.end() }; return }
                 run {
-                    try await session.start(config: VoiceSessionConfig(
+                    try await session.start(config: GeminiSessionConfig(
                         apiKey: apiKey, systemInstruction: "Answer in one or two sentences.", glasses: glasses
                     ))
                 }
@@ -59,8 +61,8 @@ private struct TalkView: View {
 }
 
 @MainActor
-private func ownTools(apiKey: String, glasses: BrilliantManager, session: VoiceSession) {
-    var config = VoiceSessionConfig(apiKey: apiKey, systemInstruction: "…", glasses: glasses)
+private func ownTools(apiKey: String, glasses: BrilliantManager, session: GeminiSession) {
+    var config = GeminiSessionConfig(apiKey: apiKey, systemInstruction: "…", glasses: glasses)
     config.functionDeclarations = [[
         "name": "battery_level",
         "description": "The glasses' battery level, in percent.",
@@ -76,7 +78,7 @@ private func ownTools(apiKey: String, glasses: BrilliantManager, session: VoiceS
 
 #if DEBUG
 @MainActor
-private func emulator(session: VoiceSession) {
+private func emulator(session: GeminiSession) {
     let glasses = BrilliantManager(transport: EmulatorTransport(ports: [18765]))
     glasses.choose(EmulatorTransport.glasses(port: 18765))
     session.gemini.endpoint = URL(string: "ws://127.0.0.1:18770")!   // only with fake_gemini.py
@@ -85,4 +87,26 @@ private func emulator(session: VoiceSession) {
 
 final class ReadmeExamplesTests: XCTestCase {
     func testTheSamplesCompile() {}
+
+    /// BrilliantVoiceCore is no product and nothing in it is public: an app sees only
+    /// BrilliantKit and the service products. (Its sources are read from this Mac;
+    /// the simulator can see them.)
+    func testTheVoiceCoreHasNothingPublic() throws {
+        let core = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Sources/BrilliantVoiceCore")
+        let files = try FileManager.default.contentsOfDirectory(at: core, includingPropertiesForKeys: nil)
+            .filter { $0.pathExtension == "swift" }
+        XCTAssertFalse(files.isEmpty, "no sources at \(core.path)")
+        for file in files {
+            let lines = try String(contentsOf: file, encoding: .utf8).components(separatedBy: "\n")
+            for (index, line) in lines.enumerated() {
+                let code = line.components(separatedBy: "//")[0]
+                XCTAssertFalse(
+                    code.range(of: #"\b(public|open)\b"#, options: .regularExpression) != nil,
+                    "\(file.lastPathComponent):\(index + 1) is public: \(line)"
+                )
+            }
+        }
+    }
 }
