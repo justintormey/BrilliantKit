@@ -10,6 +10,11 @@ let package = Package(
         .library(
             name: "BrilliantKit",
             targets: ["BrilliantKit"]
+        ),
+        // Optional: spoken conversations with Google's Gemini Live through the glasses.
+        .library(
+            name: "BrilliantKitGemini",
+            targets: ["BrilliantKitGemini"]
         )
     ],
     targets: [
@@ -31,9 +36,14 @@ let package = Package(
             path: "Sources/BrilliantKit",
             resources: [.copy("Resources/halo_app.lua")]
         ),
+        .target(
+            name: "BrilliantKitGemini",
+            dependencies: ["BrilliantKit"],
+            path: "Sources/BrilliantKitGemini"
+        ),
         .testTarget(
             name: "BrilliantKitTests",
-            dependencies: ["BrilliantKit", "CLC3"],
+            dependencies: ["BrilliantKit", "BrilliantKitGemini", "CLC3"],
             path: "Tests/BrilliantKitTests"
         )
     ]

@@ -1,3 +1,4 @@
+import BrilliantKit
 /// Where a conversation's spoken replies may play.
 public enum ReplyOutput: Sendable, Equatable {
     /// The glasses' own speaker when they have one and can cancel its echo; else the iPhone.

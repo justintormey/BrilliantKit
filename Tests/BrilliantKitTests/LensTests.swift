@@ -1,5 +1,6 @@
 import XCTest
 @testable import BrilliantKit
+@testable import BrilliantKitGemini
 
 final class LensTests: XCTestCase {
 

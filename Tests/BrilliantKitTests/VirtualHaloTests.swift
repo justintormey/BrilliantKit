@@ -1,6 +1,7 @@
 import Network
 import XCTest
 @testable import BrilliantKit
+@testable import BrilliantKitGemini
 
 /// The real Swift code and the real `halo_app.lua`, joined by
 /// `Tools/halo-emulator/run.sh`. Skipped when that is not running.

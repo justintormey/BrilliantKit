@@ -23,6 +23,6 @@ for job in $A $B $C; do
 done
 
 cd ../..
-TEST_RUNNER_VIRTUAL_HALO=1 xcodebuild test -scheme BrilliantKit \
+TEST_RUNNER_VIRTUAL_HALO=1 xcodebuild test -scheme BrilliantKit-Package \
     -destination "id=$SIM" -test-timeouts-enabled YES -maximum-test-execution-time-allowance 60 ${DERIVED_DATA:+-derivedDataPath "$DERIVED_DATA"} 2>&1 \
     | grep -E "Test Case .*(failed|skipped)|error:|Executed|TEST (SUCCEEDED|FAILED)"

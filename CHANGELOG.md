@@ -2,10 +2,11 @@
 
 This project follows [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.9.0] - 2026-12-16
 
-Documentation and project upkeep only; no change to how the kit behaves.
+**Breaking:** Gemini is now a separate, optional product. The glasses code stays in `BrilliantKit`; `VoiceSession`, `VoiceSessionConfig`, `GeminiRealtimeClient` and the other conversation types move to `BrilliantKitGemini`. Apps that use them add the `BrilliantKitGemini` product to their target and `import BrilliantKitGemini`. Nothing else changes, and apps that only drive the glasses no longer carry the Gemini code.
 
+- The package's own tests now run with the `BrilliantKit-Package` scheme.
 - Docs: the README shows the glasses on their own, without Gemini; how to run your own app against the emulator; a sample that shows errors instead of ignoring them; which callbacks the kit takes over; a custom tool; and a support table. `LensPager`, which is not public, is gone from the type table.
 - Docs: doc comments on the public API, and CONTRIBUTING.md.
 - Issue templates, including a report for real glasses, and a CI workflow that runs the glasses-program tests and compiles the package and its Swift tests.

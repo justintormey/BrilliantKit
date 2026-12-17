@@ -1,3 +1,4 @@
+import BrilliantKit
 import AVFoundation
 import Foundation
 import Network

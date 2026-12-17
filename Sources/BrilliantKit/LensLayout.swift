@@ -73,7 +73,7 @@ public enum LensLayout {
 
     /// Breaks words into pages of rows. Adding words to the end never moves
     /// the earlier ones, so text can be revealed as it arrives.
-    static func pages(_ words: [String]) -> [[String]] {
+    package static func pages(_ words: [String]) -> [[String]] {
         var pages: [[String]] = []
         var rows: [String] = []
         var row = ""
@@ -111,7 +111,7 @@ public enum LensLayout {
     }
 
     /// Left-aligned to each row's edge, so words stay put as more appear.
-    static func body(_ rows: [String], color: LensColor = .white) -> [LensRow] {
+    package static func body(_ rows: [String], color: LensColor = .white) -> [LensRow] {
         zip(rows, bodyTops).compactMap { text, top in
             text.isEmpty ? nil : LensRow(
                 x: 128 - capacity(top: top) * characterWidth / 2, y: top, color: color, text: text
@@ -124,7 +124,7 @@ public enum LensLayout {
         return LensRow(x: 128 - text.count * characterWidth / 2, y: top, color: color, text: text)
     }
 
-    static func status(_ text: String, color: LensColor) -> LensRow {
+    package static func status(_ text: String, color: LensColor) -> LensRow {
         centered(text, top: statusTop, color: color)
     }
 

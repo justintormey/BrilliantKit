@@ -32,4 +32,4 @@ jobs:
       # The tests themselves run locally with Tools/halo-emulator/run.sh: several
       # need sound hardware, which GitHub's Mac runners do not have.
       - name: Build
-        run: xcodebuild build-for-testing -scheme BrilliantKit -destination 'generic/platform=iOS Simulator' -quiet
+        run: xcodebuild build-for-testing -scheme BrilliantKit-Package -destination 'generic/platform=iOS Simulator' -quiet

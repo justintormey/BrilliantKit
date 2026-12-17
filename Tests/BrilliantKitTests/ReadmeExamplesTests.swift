@@ -1,6 +1,8 @@
 // The README's code samples, so a change that breaks them fails to build.
 // Nothing here runs: it only has to compile. Keep it in step with README.md.
 import BrilliantKit
+import BrilliantKitGemini
+@testable import BrilliantKitGemini
 import SwiftUI
 import XCTest
 

@@ -1,3 +1,4 @@
+import BrilliantKit
 import Foundation
 
 /// Reveals a reply on the lens at a pace people can read.

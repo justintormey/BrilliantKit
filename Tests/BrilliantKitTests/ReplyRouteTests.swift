@@ -1,5 +1,6 @@
 import XCTest
 @testable import BrilliantKit
+@testable import BrilliantKitGemini
 
 /// Where replies play: the glasses' speaker only with echo cancelling.
 final class ReplyRouteTests: XCTestCase {

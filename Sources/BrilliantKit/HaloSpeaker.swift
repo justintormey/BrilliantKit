@@ -126,7 +126,7 @@ public final class HaloSpeaker {
     /// first reply does not start on an empty ring.
     /// Armed only once all that is done: reply audio meanwhile is not taken (it
     /// plays on the iPhone), so it cannot mix with the silence.
-    func arm(_ settings: Settings) async throws {
+    package func arm(_ settings: Settings) async throws {
         let budget = settings.budget == 0 ? 0 : max(10, min(100, settings.budget))
         stopLocally()
         unplayed = ([], [])
@@ -152,7 +152,7 @@ public final class HaloSpeaker {
     }
 
     /// Stops the stream on the glasses.
-    func disarm() async {
+    package func disarm() async {
         let wasArmed = isArmed || arming
         arming = false
         stopLocally()
