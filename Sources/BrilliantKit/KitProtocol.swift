@@ -1,0 +1,71 @@
+import Foundation
+
+/// Messages the phone sends to the kit's glasses program (`halo_app.lua`), or to a
+/// Frame program the app bundles. Framed by `BrilliantBle.sendMessage`.
+///
+/// A code the SDK's Lua libraries use keeps the SDK's meaning. 0x80 to 0x8F are
+/// the kit's own; the SDK uses nothing above 0x7F. The table is in
+/// `docs/protocol.md`.
+public enum KitCommand: UInt8, Sendable, CaseIterable {
+    /// Frame: `TxPlainText` for the app's Frame program.
+    case textDisplay = 0x0B
+    /// `TxCaptureSettings`: take a photo (SDK `camera.lua`).
+    case capture = 0x0D
+    /// Frame: a 1-bit bitmap for the app's Frame program.
+    case hudBitmap = 0x20
+    /// Halo: a whole screen of text rows, `[x][y][colour][length][text]` repeated.
+    case lensRows = 0x80
+    /// Halo: the phone is handling the press (else the lens says it is not answering).
+    case buttonSeen = 0x81
+    /// Halo: `[x + 50][y + 50]`, where the picture sits in view.
+    case displayPan = 0x82
+    /// Halo: `[on][rate/1000][codec][flags]`; flags bit0 echo cancelling, bit1 voice filter, bit2 quiet.
+    case microphone = 0x83
+    /// Halo: `[op][volume][gain][budget]`; op 0 stop, 1 start, 2 flush, 3 stats.
+    case speaker = 0x84
+    /// Halo: `[flags][rate/1000][codec][mic flags][idle s]`. Flags: bit0 sound wake,
+    /// bit1 listen on wake, bit2 now (else the idle policy; idle 0 is off).
+    case standby = 0x85
+    /// Halo: empty; any write wakes standby.
+    case wake = 0x86
+}
+
+/// Messages from the kit's glasses program. Codes from the SDK's Lua libraries
+/// keep their SDK meaning, so `RxAudio`, `RxPhoto`, `RxTap` and `RxClick` read
+/// them as they are; 0x90 to 0x9F are the kit's own.
+public enum KitReport: UInt8, Sendable, CaseIterable {
+    /// data.lua's per-packet acknowledgement, `[0x00][status]`. `BrilliantBle` uses it.
+    case ack = 0x01
+    /// Microphone sound (SDK `audio.lua`): PCM, or whole LC3 frames, as `micStarted` said.
+    case micData = 0x05
+    /// The microphone stopped (SDK `audio.lua`).
+    case micEnd = 0x06
+    /// Part of a photo (SDK `camera.lua`).
+    case photoData = 0x07
+    /// The end of a photo (SDK `camera.lua`), empty.
+    case photoEnd = 0x08
+    /// A tap, `[1 single, 2 double, 3 triple]` (SDK `tap.lua`).
+    case tap = 0x09
+    /// A press of Halo's button, `[ClickType]` (SDK `RxClick`).
+    case click = 0x0B
+    /// `[level 0-100][charging 0/1]` (SDK `battery.lua`, plus the charging byte).
+    case battery = 0x0C
+    /// The kit program started: `[protocol][capabilities][firmware version]`.
+    case ready = 0x90
+    /// Something went wrong on the glasses: `[code][text]`.
+    case notice = 0x91
+    /// Speaker counters, 5 × UInt32 big-endian: the answer to a flush or stats request.
+    case speakerStats = 0x92
+    /// The glasses went to standby: `[charging 0/1]`.
+    case standbyEntered = 0x93
+    /// `[HaloWakeSource]`; 0 is the standby heartbeat.
+    case keepalive = 0x94
+    /// `[frames]`: LC3 microphone frames the glasses could not send.
+    case micGap = 0x95
+    /// `[codec][rate/1000]`: a microphone stream starts; its sound follows on `micData`.
+    case micStarted = 0x96
+}
+
+/// The kit program's protocol version, sent in `KitReport.ready`. A program that
+/// reports less is replaced.
+let kitProtocolVersion: UInt8 = 3

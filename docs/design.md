@@ -16,7 +16,7 @@ Requirements for Halo are in [openspec/specs/halo-glasses](../openspec/specs/hal
 - One Bluetooth write is one command line. The firmware adds the newline and splits on any inside, so Lua files are uploaded as escaped strings.
 - `require` on Halo loads and runs the file every time; it does not cache.
 - A break (0x03) raises "interrupted" once, in the innermost `pcall`, so every `pcall` has to hand it on.
-- Button and tap codes are defined by `halo_app.lua`, not by the firmware. They arrive as message type `0x09`; see `BrilliantButtonEvent`.
+- Button and tap codes are defined by the glasses program, not by the firmware. Since 0.11.0 they are the SDK's: clicks on `0x0B` (`RxClick`, `ClickType`) and taps on `0x09` (`tap.lua`). All codes: `docs/protocol.md`.
 - Halo starts with its display in power save from a cold boot. It has no second buffer, so `show()` does nothing there. After a VM restart (every connect's break and reset) the display keeps whatever the previous program left, so `halo_app.lua` blanks the lens and turns power save on at boot.
 - Speaker audio is raw PCM or LC3 on `7a230005` with no header, and the link must be paired. The glasses hold it in an 8 KB ring; a write that does not fit is rejected whole (silently, with write-without-response). Audio sent before `frame.speaker.start` plays once the stream starts, and `stop` flushes the ring. Any write wakes the glasses from standby.
 - Releasing the button at the 2-second blip puts Halo into deep sleep. Holding on reaches the pairing window at 5 seconds and ship mode at 15 seconds (when not charging).

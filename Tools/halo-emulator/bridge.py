@@ -15,7 +15,7 @@
       {"battery": 40}                the battery level the firmware reports
       {"charging": true}             on or off the charger
       {"drop": true}                 cut the link
-      {"lens": true}                 reply: what is lit, and a PNG
+      {"lens": true}                 reply: what is lit ("lit" pixels, "rows" bands, "box"), and a PNG
       {"state": true}                reply: microphone, camera and speaker on or off,
                                      the microphone's encoder, aec, voice and gain, and
                                      "standby", "wakeup_source", "standby_entries" and
@@ -60,7 +60,12 @@ class Glasses:
         self.emu.connect()
 
     def printed(self, text):
-        self.notify(text.encode() + b"\n")
+        # The emulator's Lua strings are latin-1 (one char a byte): send the bytes back as they are.
+        try:
+            raw = text.encode("latin-1")
+        except UnicodeEncodeError:
+            raw = text.encode()
+        self.notify(raw + b"\n")
 
     def notify(self, data):
         with self.lock:
@@ -79,12 +84,13 @@ class Glasses:
             self.emu.stop()
             self.emu.connect()
         else:
-            for line in data.decode().split("\n"):
+            # Bytes as they are: the emulator's Lua runs strings as latin-1, so UTF-8 passes through.
+            for line in data.decode("latin-1").split("\n"):
                 if line:
                     self.run(line)
 
     def run(self, line):
-        if "require(" in line:  # runs until it is interrupted
+        if line.lstrip().startswith("require("):  # runs until it is interrupted
             (self.emu._sandbox_dir / "boot.lua").write_text(line)
             self.emu.start("boot.lua")
             return
@@ -158,7 +164,7 @@ class Glasses:
             png = io.BytesIO()
             seen.save(png, "PNG")
             return {"lit": sum(v > 0 for v in gray.getdata()), "outside": sum(v > 0 for v in outside.getdata()),
-                    "rows": self.rows(gray), "png": base64.b64encode(png.getvalue()).decode()}
+                    "rows": self.rows(gray), "box": list(gray.getbbox() or []), "png": base64.b64encode(png.getvalue()).decode()}
         return {"ok": True}
 
     @staticmethod

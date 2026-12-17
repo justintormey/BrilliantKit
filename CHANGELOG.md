@@ -2,6 +2,20 @@
 
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [0.11.0] - 2026-12-17
+
+**Breaking:** BrilliantKit speaks brilliant_sdk's protocol. Apps that only use `BrilliantManager`'s calls and callbacks need no change; apps that used the message codes do. Full name map, code table and migration: `docs/protocol.md`.
+
+- **New `BrilliantBle` and `BrilliantMsg`:** Swift ports of the SDK's two Python layers. Connect by name, send Lua and wait for its print, break/reset/remove, upload files (same escaping and chunks as the SDK), list, read, rename and remove files, send messages with the SDK's framing and acknowledgements, upload the SDK's Lua libraries and your own glasses program, and receive messages by code as handlers or `AsyncStream`s. A program written for the SDK runs unchanged from Swift: the SDK's `plain_text` example runs in the tests.
+- **New message types:** `TxPlainText`, `TxCode`, `TxCaptureSettings`, `RxPhoto`, `RxAudio`, `RxTap`, `RxClick`, `ClickType`, packed byte for byte as the SDK packs them.
+- **SDK Lua libraries bundled:** the 13 libraries, minified and not, vendored unmodified from a pinned SDK commit, with `Tools/sdk-lua/check.sh` to check the copy.
+- **Changed codes:** `halo_app.lua` now runs on the SDK's `data.lua` and `camera.lua`. Codes the SDK uses keep the SDK's meaning (clicks `0x0B`, taps `0x09`, microphone `0x05`/`0x06`, photo `0x07`/`0x08`, battery `0x0C`, capture `0x0D`); the kit's own messages moved to `0x80`-`0x9F` (`KitCommand`, `KitReport`). Kit protocol 3; a pair still running an older program is updated on connect.
+- **Removed:** `BrilliantMessageType`, `BrilliantButtonEvent`, `BrilliantManager.packets`, `LuaUploadEncoder`, and the kit's own continuation (`0x7F`) and reset (`0x7E`) packets.
+- Every data packet is now acknowledged by the glasses, and a packet they could not take is reported as `BrilliantError.messageFailed` instead of being lost silently. On Halo the phone keeps no more unacknowledged bytes than the glasses can hold.
+- LC3 microphone: the glasses announce the codec (`micStarted`) and report frames they could not send (`micGap`), which are concealed, instead of numbering packets.
+- Frame: the SDK libraries are bundled, so apps supply only `frame_app.min.lua`; photos use `TxCaptureSettings` and text uses `TxPlainText`.
+- Tests: golden bytes recorded from the SDK's own Python code (`Tools/sdk-golden/make_fixtures.py`) for packets, uploads and Tx messages; on the virtual Halo, a 40 KB upload read back, 10 KB through the SDK's `data.lua`, and the SDK's `plain_text` example.
+
 ## [0.10.0] - 2026-12-16
 
 **Breaking:** each live voice service is its own product, with its own types and only the features that service has. There is no shared conversation interface.

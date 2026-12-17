@@ -10,18 +10,14 @@ final class LC3MicDecoderTests: XCTestCase {
         }
     }
 
-    private func packet(_ sequence: UInt8, _ frames: ArraySlice<Data>) -> Data {
-        Data([sequence]) + frames.reduce(Data(), +)
-    }
-
     func testSixFramesGive1920Bytes() throws {
         var decoder = LC3MicDecoder()
         let six = try frames(6, encoder: LC3Encoder())
-        XCTAssertEqual(decoder.decode(packet: packet(0, six[...])).count, 1920)
+        XCTAssertEqual(decoder.decode(frames: six.reduce(Data(), +)).count, 1920)
         // A part frame at the end is not decoded, and nothing at all gives nothing.
-        XCTAssertEqual(decoder.decode(packet: packet(1, six[0..<1]) + Data(count: 17)).count, 320)
-        XCTAssertEqual(decoder.decode(packet: Data([2]) + Data(count: 39)).count, 0)
-        XCTAssertEqual(decoder.decode(packet: Data()).count, 0)
+        XCTAssertEqual(decoder.decode(frames: six[0] + Data(count: 17)).count, 320)
+        XCTAssertEqual(decoder.decode(frames: Data(count: 39)).count, 0)
+        XCTAssertEqual(decoder.decode(frames: Data()).count, 0)
     }
 
     func testMatchesAPlainDecoder() throws {
@@ -29,41 +25,28 @@ final class LC3MicDecoderTests: XCTestCase {
         var decoder = LC3MicDecoder()
         let plain = try LC3Decoder()
         let expected = try encoded.map { try plain.decode(frameData: $0) }.reduce(Data(), +)
-        let got = decoder.decode(packet: packet(0, encoded[0..<6])) + decoder.decode(packet: packet(1, encoded[6..<12]))
+        let got = decoder.decode(frames: encoded[0..<6].reduce(Data(), +)) + decoder.decode(frames: encoded[6..<12].reduce(Data(), +))
         XCTAssertEqual(got, expected)
     }
 
-    func testALostPacketIsConcealedFrameForFrame() throws {
-        let encoded = try frames(18, encoder: LC3Encoder())
+    func testLostFramesAreConcealedAndCapped() throws {
+        let encoded = try frames(6, encoder: LC3Encoder())
         var decoder = LC3MicDecoder()
-        XCTAssertEqual(decoder.decode(packet: packet(10, encoded[0..<6])).count, 1920)
-        // Packet 11 was lost: its 6 frames come back as concealment ahead of packet 12.
-        let after = decoder.decode(packet: packet(12, encoded[12..<18]))
-        XCTAssertEqual(after.count, (6 + 6) * 320)
+        XCTAssertEqual(decoder.decode(frames: encoded.reduce(Data(), +)).count, 1920)
+        XCTAssertEqual(decoder.conceal(frames: 6).count, 6 * 320)
+        // More than 30 frames (300 ms) is capped.
+        XCTAssertEqual(decoder.conceal(frames: 99).count, 30 * 320)
+        XCTAssertEqual(decoder.conceal(frames: 0).count, 0)
     }
 
-    func testGapsWrapAndAreCapped() throws {
-        let encoded = try frames(12, encoder: LC3Encoder())
-        var decoder = LC3MicDecoder()
-        _ = decoder.decode(packet: packet(254, encoded[0..<6]))
-        // 255 and 0 lost: the sequence wraps, so the gap is 2 packets.
-        XCTAssertEqual(decoder.decode(packet: packet(1, encoded[6..<7])).count, (12 + 1) * 320)
-        // 99 lost one-frame packets: capped at 30 frames (300 ms).
-        XCTAssertEqual(decoder.decode(packet: packet(101, encoded[7..<8])).count, (30 + 1) * 320)
-        // The same packet again is not a gap.
-        XCTAssertEqual(decoder.decode(packet: packet(101, encoded[8..<9])).count, 320)
-    }
-
-    func testResetAfterStopForgetsTheSequence() throws {
+    func testResetStartsAFreshCodec() throws {
         let encoder = try LC3Encoder()
         var decoder = LC3MicDecoder()
-        _ = decoder.decode(packet: packet(0, try frames(6, encoder: encoder)[...]))
-        _ = decoder.decode(packet: packet(1, try frames(6, from: 6, encoder: encoder)[...]))
+        _ = decoder.decode(frames: try frames(6, encoder: encoder).reduce(Data(), +))
         decoder.reset()
-        // A new stream starts again at 0: no gap, and a fresh codec state.
         let restarted = try frames(6, encoder: LC3Encoder())
         let fresh = try LC3Decoder()
         let expected = try restarted.map { try fresh.decode(frameData: $0) }.reduce(Data(), +)
-        XCTAssertEqual(decoder.decode(packet: packet(0, restarted[...])), expected)
+        XCTAssertEqual(decoder.decode(frames: restarted.reduce(Data(), +)), expected)
     }
 }

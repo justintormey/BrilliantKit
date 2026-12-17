@@ -1,0 +1,172 @@
+# Protocol and the brilliant_sdk name map
+
+BrilliantKit speaks brilliant_sdk's protocol since 0.11.0. A program written for
+the SDK runs unchanged from Swift, and BrilliantKit's own glasses program
+(`halo_app.lua`) is built on the SDK's Lua libraries, vendored byte for byte in
+`Sources/BrilliantKit/Resources/sdk-lua` (commit in `VENDORED.md`;
+`Tools/sdk-lua/check.sh` checks the copy).
+
+## Layers
+
+| Layer | brilliant_sdk (Python) | BrilliantKit (Swift) |
+|---|---|---|
+| Bluetooth, Lua, files | `brilliant_ble.BrilliantBle` | `BrilliantBle` |
+| Messages, std libs, app | `brilliant_msg.BrilliantMsg` | `BrilliantMsg` |
+| Ready-made glasses app | none | `BrilliantManager` (runs `halo_app.lua`, uses `ble` and `msg`) |
+
+`BrilliantManager.ble` and `BrilliantManager.msg` are the layers the manager runs
+on. Use them to add your own message codes next to the kit's, or use
+`BrilliantBle`/`BrilliantMsg` alone to run your own glasses program.
+
+## Wire format
+
+As brilliant_sdk:
+
+- A Lua line is one UTF-8 write. `0x03` breaks, `0x04` resets, `0x05` removes `main.lua`.
+- A data write starts `0x01`. A message is `[0x01][code][size hi][size lo][payload…]`,
+  and each further packet is `[0x01][code][payload…]`. A packet is at most
+  `ble_write_size(min(max write, 512)) - 1` bytes after the `0x01`.
+- The SDK's `data.lua` answers every data packet with `01 00 00`, or `01 00 01`
+  when it could not take it; the phone sees `01 01 00 status`. On Halo the phone
+  keeps at most `receiveBufferSize` (4096) bytes unacknowledged; on Frame it waits
+  for each acknowledgement. A failed packet makes the next `waitForAcks` (or the
+  manager's next send) throw `BrilliantError.messageFailed` with what Lua printed.
+- File uploads are `f=frame.file.open('path','w');print(1)`, then
+  `f:write("…");print(1)` chunks, then `f:close();print(nil)`, escaped and chunked
+  as `upload_file_from_string`.
+
+`Tests/BrilliantKitTests/SDKGoldenTests.swift` checks these byte for byte against
+writes recorded from the SDK's own Python code (`Tools/sdk-golden/make_fixtures.py`).
+
+## Message codes (kit protocol 3)
+
+Codes the SDK uses keep the SDK's meaning. BrilliantKit's own messages use
+`0x80`-`0x8F` (phone to glasses) and `0x90`-`0x9F` (glasses to phone), which the
+SDK does not use.
+
+### Phone to glasses (`KitCommand`)
+
+| Code | Name | Payload | SDK |
+|---|---|---|---|
+| `0x0B` | `textDisplay` | `TxPlainText` (Frame) | example code |
+| `0x0D` | `capture` | `TxCaptureSettings` | `camera.lua` |
+| `0x20` | `hudBitmap` | sprite (Frame) | example code |
+| `0x80` | `lensRows` | `LensLayout.payload` | kit |
+| `0x81` | `buttonSeen` | empty | kit |
+| `0x82` | `displayPan` | `[x, y]` | kit |
+| `0x83` | `microphone` | `[on, rate/1000, codec, flags]` | kit |
+| `0x84` | `speaker` | `[command, …]` | kit |
+| `0x85` | `standby` | policy | kit |
+| `0x86` | `wake` | empty | kit |
+
+### Glasses to phone (`KitReport`)
+
+| Code | Name | Payload | SDK |
+|---|---|---|---|
+| `0x01` | `ack` | `[0, status]` | `data.lua` |
+| `0x05` | `micData` | PCM, or whole LC3 frames | `audio.lua` (`RxAudio`) |
+| `0x06` | `micEnd` | empty | `audio.lua` (`RxAudio`) |
+| `0x07` | `photoData` | JPEG bytes | `camera.lua` (`RxPhoto`) |
+| `0x08` | `photoEnd` | last JPEG bytes, or empty | `camera.lua` (`RxPhoto`) |
+| `0x09` | `tap` | `[1 single, 2 double, 3 triple]` | `tap.lua` (`RxTap`) |
+| `0x0B` | `click` | `[1 single, 2 double, 3 long]` (`ClickType`) | `RxClick` |
+| `0x0C` | `battery` | `[level, charging]` | `battery.lua` |
+| `0x90` | `ready` | `[3, capabilities, firmware…]` | kit |
+| `0x91` | `notice` | `[kind, text…]` | kit |
+| `0x92` | `speakerStats` | 5 × big-endian `UInt32` | kit |
+| `0x93` | `standbyEntered` | `[reason]` | kit |
+| `0x94` | `keepalive` | `[wake source]` | kit |
+| `0x95` | `micGap` | `[frames lost]` | kit |
+| `0x96` | `micStarted` | `[codec, rate/1000]` | kit |
+
+A program that answers `ready` with a protocol below 3 (or sends the old `0x0A`
+ready) is stale, and the manager uploads `halo_app.lua` again.
+
+## Name map
+
+Every public BrilliantKit type. "Kit" means brilliant_sdk has no counterpart.
+
+### brilliant_ble → `BrilliantBle`
+
+| Python | Swift |
+|---|---|
+| `BrilliantBle(…)`, `connect(name=, timeout=, print_response_handler=, data_response_handler=, disconnect_handler=)` | `BrilliantBle(transport:)`, `connect(name:timeout:printResponseHandler:dataResponseHandler:disconnectHandler:)` |
+| `disconnect()`, `is_connected()` | `disconnect()`, `isConnected` |
+| `BrilliantDeviceType` | `BrilliantDeviceType` (`.halo`, `.frame`, `.unknown`) |
+| `max_lua_payload()`, `max_data_payload()`, `ble_write_size` | `maxLuaPayload()`, `maxDataPayload()`, `BrilliantBle.bleWriteSize(_:)` |
+| `receive_buffer_size` | `receiveBufferSize` |
+| `send_lua(string, await_print=)` | `sendLua(_:awaitPrint:timeout:)` |
+| `send_data(data, await_data=)` | `sendData(_:awaitData:timeout:)` |
+| `send_message(code, payload)` | `sendMessage(_:_:)` |
+| `wait_for_acks()` | `waitForAcks(timeout:)` |
+| `send_audio(data)` | `sendAudio(_:)` |
+| `send_break_signal()`, `send_reset_signal()`, `send_remove_signal()` | `sendBreakSignal()`, `sendResetSignal()`, `sendRemoveSignal()`; codes in `BrilliantSignal` |
+| `upload_file(local, frame_file)`, `upload_file_from_string(content, frame_file)` | `uploadFile(_:framePath:)`, `uploadFileFromString(_:framePath:)` |
+| `drain_print_channel()` | `drainPrintChannel(quiet:maxTotal:)` |
+| file listing helpers | `listFiles(_:)` → `[GlassesFile]`, `removeFile(_:)`, `renameFile(_:to:)`, `makeDirectory(_:)`, `readFile(_:)` |
+| print and data handlers | `printResponseHandler`, `dataResponseHandler`, `disconnectHandler` |
+| Bleak | `GlassesTransport` (protocol), `GlassesTransportEvent`, `DiscoveredGlasses`, `BrilliantUUIDs`; `EmulatorTransport` (kit: a virtual Halo over TCP) |
+
+### brilliant_msg → `BrilliantMsg`
+
+| Python | Swift |
+|---|---|
+| `BrilliantMsg()`, `connect(initialize=, name=)`, `disconnect()`, `is_connected()` | `BrilliantMsg(ble:)`, `connect(initialize:name:)`, `disconnect()`, `isConnected` |
+| `print_short_text(text)` | `printShortText(_:)` |
+| `upload_stdlua_libs(lib_names, minified=)` | `uploadStdLuaLibs(_:minified:)`; `BrilliantMsg.stdLuaLib(_:minified:)` reads one |
+| `upload_frame_app(local_filename, frame_filename=)` | `uploadFrameApp(_:frameFilename:)`, `uploadFrameApp(source:frameFilename:)` |
+| `start_frame_app(frame_app_name=, await_print=)`, `stop_frame_app(reset=)` | `startFrameApp(_:awaitPrint:)`, `stopFrameApp(reset:)` |
+| `attach_print_response_handler(handler)`, `detach_print_response_handler()` | `attachPrintResponseHandler(_:)`, `detachPrintResponseHandler()` |
+| `send_message(code, payload)` | `sendMessage(_:_:)` with `Data` or any `TxMessage` |
+| `register_data_response_handler(subscriber, codes, handler)`, `unregister_data_response_handler(subscriber)` | `registerDataResponseHandler(_:codes:handler:)`, `unregisterDataResponseHandler(_:)`; also `messages(codes:)` as an `AsyncStream` |
+| `TxPlainText`, `TxCode`, `TxCaptureSettings` (`pack()`) | `TxPlainText`, `TxCode`, `TxCaptureSettings` (`pack()`), all `TxMessage` |
+| `RxPhoto`, `RxAudio` (`to_wav_bytes`), `RxTap`, `RxClick`, click types | `RxPhoto`, `RxAudio` (`toWavBytes`), `RxTap`, `RxClick`, `ClickType` |
+| `TxSprite`, `TxTextPage`, `RxIMU`, exposure and metering messages | not yet (0.12.0 and 0.13.0) |
+
+### Audio
+
+| Python | Swift |
+|---|---|
+| `lc3py` encoder and decoder | `LC3Encoder`, `LC3Decoder`, `LC3Configuration`, `LC3Error` |
+| resampling in examples | `AudioUpsampler` (kit) |
+
+### Kit only
+
+| Swift | What it is |
+|---|---|
+| `BrilliantManager` | Connects, uploads and runs `halo_app.lua`, and gives the lens, microphone, camera, speaker, buttons, battery and standby as Swift calls. |
+| `KitCommand`, `KitReport` | The message codes above. |
+| `BrilliantConnectionState`, `BrilliantError` | Connection state and errors. |
+| `HaloCapabilities`, `HaloFirmware`, `HaloFirmwareVersion` | What the running program and firmware can do, and update advice. |
+| `HaloMicrophoneCodec` | PCM or LC3 from the glasses' microphone. |
+| `HaloSpeaker`, `HaloSpeakerStats` | Speaker streaming and its counters. |
+| `HaloPowerState`, `HaloStandbyPolicy`, `HaloWakeSource` | Standby and wake. |
+| `HaloPan` | Moving the lens image. |
+| `LensLayout`, `LensRow`, `LensColor` | Text rows for the lens. |
+| `FrameBitmap`, `HUDRenderer`, `HUDMicState`, `HUDCameraState` | Frame bitmaps. |
+| `GlassesStatus`, `GlassesStatusPill`, `GlassesStatusSection` | SwiftUI status and pairing views. |
+| `GlassesFile` | An entry from `listFiles`. |
+
+## Moving from 0.10 to 0.11
+
+Breaking, for apps that used the codes or the manager's internals. Apps that only
+use `BrilliantManager`'s calls and callbacks need no change.
+
+- `BrilliantMessageType` and `BrilliantButtonEvent` are gone. Use `KitReport`,
+  `KitCommand` and `ClickType`. Taps are `KitReport.tap` with `[1]`, `[2]` or `[3]`.
+- `BrilliantManager.packets(…)` is gone; `BrilliantBle.messagePackets(_:_:packetSize:)`
+  builds SDK packets (without the leading `0x01`).
+- The old continuation (`0x7F`) and reset (`0x7E`) packets are gone: messages use
+  SDK framing and every packet is acknowledged.
+- LC3 microphone packets no longer start with a sequence number. The glasses send
+  `micStarted` with the codec first, whole frames on `micData`, and `micGap` with
+  the number of frames they could not send; the manager conceals them as before.
+- `photoEnd` carries no size; a photo is checked by its JPEG start and end markers.
+- The glasses program is `halo_app.lua` plus the SDK's `data.min.lua` and
+  `camera.min.lua`. A pair still running a 0.10 program is detected as stale and
+  updated on the next connect.
+- `LuaUploadEncoder` is gone; use `BrilliantBle.uploadFileFromString`.
+- New: `BrilliantError.messageFailed` and `BrilliantError.luaError`.
+- On Frame, `takePhoto` now sends `TxCaptureSettings` and `showText` sends `TxPlainText`.
+  Frame apps still supply their own `frame_app.min` (see the README); the other SDK
+  libraries are now bundled.

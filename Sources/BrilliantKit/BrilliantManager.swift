@@ -42,49 +42,6 @@ public enum BrilliantDeviceType: String, Sendable {
     case halo
 }
 
-/// BLE message-type bytes. These are the *second* byte of an inbound/outbound
-/// raw-data frame (`0x01` prefix + type + payload). RX values arrive from the
-/// device; TX values are sent to it.
-///
-/// `buttonEvent` (0x09) is a BrilliantKit convention, not an SDK firmware value:
-/// `halo_app.lua` sends `string.char(0x09, code)` from its button and tap
-/// handlers. The firmware adds the `0x01` prefix itself.
-///
-/// Low-level wire protocol. Apps do not need it: `BrilliantManager` sends and
-/// reads these for you. It may become internal before 1.0.
-public enum BrilliantMessageType: UInt8, Sendable {
-    case rawDataPrefix = 0x01
-    case breakSignal = 0x03
-    case resetSignal = 0x04
-    case audioDataNonFinal = 0x05
-    case audioDataFinal = 0x06
-    case photoData = 0x07
-    case photoEnd = 0x08
-    case buttonEvent = 0x09       // BrilliantKit convention (see above)
-    case hudBitmap = 0x20         // 1-bit HUD bitmap blit (BrilliantKit)
-    case appReady = 0x0a          // halo_app.lua started: [protocol][capabilities][firmware version]
-    case textDisplay = 0x0b
-    case batteryStatus = 0x0c
-    case cameraCapture = 0x0d
-    case notice = 0x0e            // halo_app.lua reports a fault: [code][text]
-    case speakerStats = 0x0f      // Halo only: 5 x UInt32 big-endian, the answer to a flush or stats request
-    case standbyEntered = 0x10    // Halo only: [charging 0/1], the glasses went to standby
-    case audioLC3 = 0x11          // Halo only: [sequence][LC3 frames, 40 bytes each]
-    case lensRows = 0x21          // Halo only: a whole screen of text
-    case buttonSeen = 0x22        // Halo only: the phone is handling the press
-    case displayPan = 0x23        // Halo only: [x + 50][y + 50], where the picture sits in view
-    case microphoneControl = 0x30
-    case speakerControl = 0x31    // Halo only: [op][volume][gain][budget]; op 0 stop, 1 start, 2 flush, 3 stats
-    /// Halo only: `[flags][rate/1000][codec][mic flags][idle s]`. Flags: bit0 sound wake,
-    /// bit1 listen on wake, bit2 now (else the idle policy; idle 0 is off).
-    case standby = 0x32
-    case wake = 0x33              // Halo only: empty; any write wakes standby
-    case resetPartial = 0x7e      // Halo only: [type], drop a half-built message of that type
-    /// Not a message: Halo continuation packets are `[0x01][0x7F][type][more payload]`.
-    case continuation = 0x7f
-    case keepalive = 0xfe         // Halo only: [HaloWakeSource]; 0 is the standby heartbeat
-}
-
 /// What the firmware on a Halo can do, from the glasses program's READY message.
 /// Read it from `BrilliantManager.capabilities`.
 public struct HaloCapabilities: OptionSet, Sendable {
@@ -114,24 +71,6 @@ public enum HaloMicrophoneCodec: UInt8, Sendable {
     /// LC3 at 16 kHz, 32 kbps: an eighth of the PCM bytes. Decoded on the phone,
     /// so `onAudioData` still gets 16 kHz PCM.
     case lc3 = 1
-}
-
-/// Button/tap sub-codes carried in a `buttonEvent` frame's payload byte.
-/// The manager turns these into `onButtonSingle`, `onButtonDouble`,
-/// `onButtonLong` and `onTap`.
-public enum BrilliantButtonEvent: UInt8, Sendable {
-    /// One press of the button. Halo only.
-    case singleClick = 0x01
-    /// Two quick presses. Halo only.
-    case doubleClick = 0x02
-    /// A long press. Halo only. Holding for 2 seconds turns the glasses off.
-    case longClick = 0x03
-    /// A tap on the frame, from the motion sensor. Frame and Halo.
-    case tap = 0x04
-    /// Two taps. Halo only. Not passed to any callback yet.
-    case doubleTap = 0x05
-    /// Three taps. Halo only. Not passed to any callback yet.
-    case tripleTap = 0x06
 }
 
 /// BLE UUIDs. Frame and Halo share the service + TX/RX characteristics; only
@@ -179,8 +118,8 @@ public final class BrilliantManager {
     public private(set) var firmwareVersion: String?
     /// What the glasses' firmware can do. Empty until the Halo program is running.
     public private(set) var capabilities: HaloCapabilities = []
-    /// The glasses ran an older program than this kit's (READY with protocol 1).
-    /// It is uploaded again once per launch.
+    /// The glasses ran an older program than this kit's (READY with a protocol
+    /// below 3). It is uploaded again once per launch.
     public private(set) var programIsStale = false
     /// The firmware is older than `HaloFirmware.recommended`.
     public var firmwareNeedsUpdate: Bool { isHalo && HaloFirmware.needsUpdate(firmwareVersion) }
@@ -251,6 +190,14 @@ public final class BrilliantManager {
     /// Halo's speaker, for replies played on the glasses.
     public let speaker: HaloSpeaker
 
+    /// The SDK-style layers under this manager, on the same link: `ble` for Lua
+    /// commands, files and raw messages, `msg` for reading the kit program's
+    /// messages with `RxAudio`, `RxPhoto`, `RxTap` or `RxClick`. Sending your own
+    /// messages to the kit program does nothing; it only reads the codes in
+    /// `KitCommand`.
+    public let ble: BrilliantBle
+    public let msg: BrilliantMsg
+
     // MARK: Power (Halo)
 
     /// Whether Halo is awake or in standby, as far as the phone knows.
@@ -298,12 +245,12 @@ public final class BrilliantManager {
     private var restarts = 0
 
     private var lastWrite: Task<Void, Error>?
-    private var replies: [Bool] = []
-    private var replyWaiter: (id: UUID, continuation: CheckedContinuation<Bool, Error>)?
     private var readyWaiter: (id: UUID, continuation: CheckedContinuation<Void, Error>)?
     private var photoWaiter: (id: UUID, continuation: CheckedContinuation<Data, Error>)?
     private var photo = PhotoAssembler()
     private var micDecoder = LC3MicDecoder()
+    /// The running microphone stream sends LC3 (from the glasses' `micStarted`).
+    private var micStreamIsLC3 = false
     /// The last microphone message asked for "on" and the glasses' stream is still running.
     private var microphoneAsked = false
     private var lastLuaText: String?
@@ -317,8 +264,14 @@ public final class BrilliantManager {
     /// skipped once a newer one exists.
     private var lensScreen = 0
     /// Pauses before each retry of a write the glasses refused. Tests shorten them.
-    var queueFullRetryDelays: [Duration] = [.milliseconds(150), .milliseconds(300), .milliseconds(450)]
-    var busyRetryDelays: [Duration] = [.milliseconds(40), .milliseconds(80), .milliseconds(120)]
+    var queueFullRetryDelays: [Duration] {
+        get { ble.queueFullRetryDelays }
+        set { ble.queueFullRetryDelays = newValue }
+    }
+    var busyRetryDelays: [Duration] {
+        get { ble.busyRetryDelays }
+        set { ble.busyRetryDelays = newValue }
+    }
     var lensRetryDelay: Duration = .milliseconds(200)
     /// How long `enterStandby` waits for the glasses to say they sleep.
     var standbyTimeout: Duration = .seconds(5)
@@ -357,10 +310,14 @@ public final class BrilliantManager {
         let transport = transport ?? BluetoothTransport(restoreIdentifier: restoreIdentifier)
         self.transport = transport
         speaker = HaloSpeaker(transport: transport)
+        ble = BrilliantBle(link: transport)
+        msg = BrilliantMsg(ble: ble)
         if let id = defaults.string(forKey: Self.chosenIDKey).flatMap(UUID.init(uuidString:)) {
             chosen = DiscoveredGlasses(id: id, name: defaults.string(forKey: Self.chosenNameKey) ?? "Glasses")
         }
-        transport.onEvent = { [weak self] in self?.handle($0) }
+        ble.onLinkEvent = { [weak self] in self?.handle($0) }
+        ble.printObservers.append { [weak self] in self?.printed($0) }
+        ble.dataObservers.append { [weak self] in self?.receivedMessage($0) }
         (transport as? BluetoothTransport)?.onLog = { [weak self] in self?.logEvent($0) }
         transport.onSpeakerRoom = { [weak self] in self?.speaker.roomAvailable() }
         speaker.log = { [weak self] in self?.logEvent($0) }
@@ -368,7 +325,7 @@ public final class BrilliantManager {
             guard let self else { throw BrilliantError.notConnected }
             guard self.connectionState == .ready else { throw BrilliantError.notReady }
             guard self.isHalo else { throw BrilliantError.notSupported }
-            try await self.send(.speakerControl, payload)
+            try await self.send(.speaker, payload)
         }
     }
 
@@ -408,7 +365,7 @@ public final class BrilliantManager {
         if let chosen {
             connectionState = .connecting
             logEvent("Connecting to \(chosen.name)")
-            transport.connect(to: chosen.id)
+            ble.link(to: chosen)
         } else {
             look()
         }
@@ -420,7 +377,7 @@ public final class BrilliantManager {
         settleTask = nil
         connectionState = .scanning
         logEvent("Looking for glasses")
-        transport.startDiscovery()
+        ble.startDiscovery()
     }
 
     /// Looks for pairs and waits for `choose(_:)`, even if only one is found.
@@ -440,7 +397,7 @@ public final class BrilliantManager {
         defaults.set(glasses.name, forKey: Self.chosenNameKey)
         settleTask?.cancel()
         settleTask = nil
-        transport.stopDiscovery()
+        ble.stopDiscovery()
         begin()
     }
 
@@ -464,7 +421,7 @@ public final class BrilliantManager {
         settleTask = nil
         launchTask?.cancel()
         launchTask = nil
-        transport.disconnect()
+        ble.unlink()
         cleanup()
         connectionState = .disconnected
     }
@@ -494,8 +451,6 @@ public final class BrilliantManager {
         panTask?.cancel()
         panTask = nil
         lastWrite = nil
-        replies = []
-        finishReply(.failure(BrilliantError.notConnected))
         finishReady(.failure(BrilliantError.notConnected))
         finishPhoto(.failure(BrilliantError.notConnected))
     }
@@ -537,11 +492,11 @@ public final class BrilliantManager {
             Task {
                 // A refused link fails at once; do not spin on it.
                 try? await Task.sleep(for: .milliseconds(500))
-                if connectionState == .reconnecting { transport.connect(to: chosen.id) }
+                if connectionState == .reconnecting { ble.link(to: chosen) }
             }
 
-        case .received(let data):
-            received(data)
+        case .received:
+            break   // BrilliantBle hands these on to printed(_:) and receivedMessage(_:)
         }
     }
 
@@ -612,27 +567,24 @@ public final class BrilliantManager {
     }
 
     private func startHaloApp() async throws {
-        guard let url = Bundle.module.url(forResource: "halo_app", withExtension: "lua"),
-              let source = try? String(contentsOf: url, encoding: .utf8) else {
-            throw BrilliantError.invalidData
-        }
-        let program = HaloProgram(source: source)
-
+        let program = try HaloProgram.bundled()
         var forceUpload = false
         for attempt in 1...2 {
             try await takeCommandLine()
-            // Skips the upload when the glasses already hold exactly this program.
+            // Skips the upload when the glasses already hold exactly these files.
             var upToDate = false
             if !forceUpload { upToDate = try await ask(program.checkCommand) }
             if !upToDate {
                 _ = try await ask("pcall(frame.file.remove, \"\(HaloProgram.stampFilename)\");print(0)")
-                try await upload(filename: HaloProgram.filename, content: program.code)
-                try await upload(filename: HaloProgram.stampFilename, content: program.stamp)
+                for file in program.files {
+                    try await ble.uploadFileFromString(file.content, framePath: file.name)
+                }
+                try await ble.uploadFileFromString(program.stamp, framePath: HaloProgram.stampFilename)
                 logEvent("Uploaded the Halo program")
             }
             programIsStale = false
             try await waitForReady {
-                try await self.write(Data("require('\(HaloProgram.module)')".utf8), acknowledged: true)
+                try await self.ble.sendLua("require('\(HaloProgram.module)')")
             }
             // An older program answered although the stamp matched: upload it again, once.
             guard programIsStale, attempt == 1 else { return }
@@ -644,9 +596,8 @@ public final class BrilliantManager {
     /// Stops whatever is running and checks that the glasses answer.
     private func takeCommandLine() async throws {
         for attempt in 1...3 {
-            try await write(Data([BrilliantMessageType.breakSignal.rawValue]), acknowledged: false)
-            try await Task.sleep(for: .milliseconds(250))
-            replies = []
+            try await ble.sendBreakSignal()
+            try await Task.sleep(for: .milliseconds(50))
             if (try? await ask("print(0)")) == true { return }
             try Task.checkCancellation()
             logEvent("No answer from the command line (\(attempt))")
@@ -655,20 +606,13 @@ public final class BrilliantManager {
         throw BrilliantError.commandLineBusy
     }
 
-    /// A one-byte control signal, sent bare like `breakSignal` (0x03) and
-    /// `resetSignal` (0x04). On Halo it deletes `main.lua` and restarts Lua.
-    /// Not checked against the firmware source; named for that observed effect.
-    /// Not `BrilliantMessageType.audioDataNonFinal`, which shares the value but
-    /// only ever comes from the glasses, behind the 0x01 prefix.
-    private static let eraseStartupProgramSignal: UInt8 = 0x05
-
     /// Deletes another app's startup program (`main.lua`) and restarts the
-    /// glasses' Lua. Only for when they will not answer, and only when asked.
-    /// Does nothing unless a Halo is linked (`.connected`). Starts the kit's
-    /// program again 2 seconds later.
+    /// glasses' Lua (`BrilliantBle.sendRemoveSignal`). Only for when they will
+    /// not answer, and only when asked. Does nothing unless a Halo is linked
+    /// (`.connected`). Starts the kit's program again 2 seconds later.
     public func removeStartupProgram() async {
         guard isHalo, connectionState == .connected else { return }
-        try? await write(Data([Self.eraseStartupProgramSignal]), acknowledged: false)
+        try? await ble.sendRemoveSignal()
         logEvent("Removed the startup program")
         try? await Task.sleep(for: .seconds(2))
         launch()
@@ -695,7 +639,7 @@ public final class BrilliantManager {
     /// Stops the glasses program. The state goes from `.ready` to `.connected`.
     /// Throws if the write fails.
     public func stopLuaApp() async throws {
-        try await write(Data([BrilliantMessageType.breakSignal.rawValue]), acknowledged: false)
+        try await ble.sendBreakSignal()
         if connectionState == .ready { connectionState = .connected }
     }
 
@@ -707,8 +651,8 @@ public final class BrilliantManager {
     ]
 
     private func startFrameApp() async throws {
-        try await write(Data([BrilliantMessageType.breakSignal.rawValue]), acknowledged: false)
-        try await Task.sleep(for: .milliseconds(250))
+        try await ble.sendBreakSignal()
+        try await Task.sleep(for: .milliseconds(50))
         _ = try await ask("frame.stay_awake(true);print(0)")
         try? await sendFrameText("Loading...")
         try await Task.sleep(for: .milliseconds(100))
@@ -718,51 +662,30 @@ public final class BrilliantManager {
                 logEvent("\(name).lua is not in the app bundle")
                 throw BrilliantError.invalidData
             }
-            try await upload(filename: "\(name).lua", content: content)
+            try await ble.uploadFileFromString(content, framePath: "\(name).lua")
             logEvent("Uploaded \(name).lua")
         }
-        try await write(Data("require('frame_app.min')".utf8), acknowledged: true)
+        try await ble.sendLua("require('frame_app.min')")
         try await Task.sleep(for: .milliseconds(200))
     }
 
+    /// The app's own copy first; the SDK's libraries otherwise.
     private func loadFrameScript(named name: String) -> String? {
-        ["Lua", "Resources/Lua", nil]
+        let own = ["Lua", "Resources/Lua", nil]
             .compactMap { Bundle.main.url(forResource: name, withExtension: "lua", subdirectory: $0) }
             .lazy
             .compactMap { try? String(contentsOf: $0, encoding: .utf8) }
             .first
+        guard own == nil, name.hasSuffix(".min") else { return own }
+        return BrilliantMsg.stdLuaLib(String(name.dropLast(4)))
     }
 
     // MARK: Command line
 
-    private func upload(filename: String, content: String) async throws {
-        _ = try await ask("pcall(frame.file.remove, \"\(filename)\");print(0)")
-        let commands = try LuaUploadEncoder.writeCommands(
-            filename: filename, content: content, maxCommandLength: transport.maxWriteLength
-        )
-        for command in commands {
-            guard try await ask(command) else { throw BrilliantError.invalidData }
-        }
-    }
-
     /// Runs a command that prints 0 for yes or 1 for no.
     private func ask(_ command: String) async throws -> Bool {
-        try await write(Data(command.utf8), acknowledged: true)
-        if !replies.isEmpty { return replies.removeFirst() }
-        let id = UUID()
-        return try await withCheckedThrowingContinuation { continuation in
-            replyWaiter = (id, continuation)
-            Task {
-                try? await Task.sleep(for: .seconds(2))
-                finishReply(.failure(BrilliantError.timeout), id: id)
-            }
-        }
-    }
-
-    private func finishReply(_ result: Result<Bool, Error>, id: UUID? = nil) {
-        guard let waiter = replyWaiter, id == nil || id == waiter.id else { return }
-        replyWaiter = nil
-        waiter.continuation.resume(with: result)
+        let reply = try await ble.sendLua(command, awaitPrint: true, timeout: .seconds(2))
+        return reply?.trimmingCharacters(in: .whitespacesAndNewlines) == "0"
     }
 
     // MARK: - Microphone and speaker
@@ -783,7 +706,7 @@ public final class BrilliantManager {
         if enabled && !microphoneAsked && !micStartedByGlasses { micDecoder.reset() }
         // From here on its sound goes to onAudioData.
         micStartedByGlasses = false
-        try await send(.microphoneControl, payload)
+        try await send(.microphone, payload)
         microphoneAsked = enabled
         logEvent("Microphone \(enabled ? "on" : "off")")
     }
@@ -913,8 +836,9 @@ public final class BrilliantManager {
         if powerState == .standby {
             powerState = .waking
             logEvent("Waking the glasses")
-            let wake = Data([BrilliantMessageType.rawDataPrefix.rawValue, BrilliantMessageType.wake.rawValue, 0, 0])
-            try? await write([wake], acknowledged: true, resetType: nil)
+            try? await ble.sendMessage(KitCommand.wake.rawValue, Data())
+            // A wake that was lost is never acknowledged: do not hold later calls up for it.
+            try? await ble.waitForAcks(timeout: wakeTimeout)
         }
         let deadline = ContinuousClock.now + wakeTimeout
         while powerState == .waking, ContinuousClock.now < deadline {
@@ -1015,14 +939,8 @@ public final class BrilliantManager {
     public func capturePhoto(quality: UInt8? = nil, resolution: Int = 720) async throws {
         guard connectionState == .ready else { throw BrilliantError.notReady }
         photo.start()
-        let half = UInt16((isHalo ? 640 : resolution) / 2)
-        let payload = Data([
-            quality ?? (isHalo ? 2 : 3),
-            UInt8(half >> 8), UInt8(half & 0xFF),
-            0x00, 0x8C,   // pan: 140 is the centre
-            0x00          // not raw
-        ])
-        try await send(.cameraCapture, payload)
+        let settings = TxCaptureSettings(resolution: isHalo ? 640 : resolution, qualityIndex: Int(quality ?? (isHalo ? 2 : 3)))
+        try await send(.capture, settings.pack())
         logEvent("Taking a photo")
     }
 
@@ -1079,8 +997,7 @@ public final class BrilliantManager {
     }
 
     private func sendFrameText(_ text: String) async throws {
-        // x = 1, y = 1, white, spacing 4
-        try await send(.textDisplay, Data([0x00, 0x01, 0x00, 0x01, 0x01, 0x04]) + Data(text.utf8))
+        try await send(.textDisplay, TxPlainText(text: text).pack())
     }
 
     /// Draws a 1-bit bitmap. Neither glasses program in use can show one yet.
@@ -1100,153 +1017,59 @@ public final class BrilliantManager {
 
     // MARK: - Messages
 
+    /// Sends one kit message with `BrilliantBle.sendMessage`, in turn with the others.
     /// - Parameter isCurrent: checked just before the write; false skips it.
     private func send(
-        _ type: BrilliantMessageType, _ payload: Data, isCurrent: (@MainActor () -> Bool)? = nil
+        _ command: KitCommand, _ payload: Data, isCurrent: (@MainActor () -> Bool)? = nil
     ) async throws {
         if isHalo, powerState == .standby || powerState == .waking { await wakeForWrite() }
-        let packets = try Self.packets(type, payload, maxWrite: transport.maxWriteLength, halo: isHalo)
-        let kind: HaloSpeaker.WriteClass = switch type {
+        let kind: HaloSpeaker.WriteClass = switch command {
         case .lensRows: .lens
-        case .cameraCapture: .photo
+        case .capture: .photo
         default: .control
         }
-        // Halo silently drops an unacknowledged write when it is busy.
-        try await write(
-            packets, acknowledged: isHalo, resetType: isHalo && packets.count > 1 ? type : nil,
-            yieldingTo: isHalo ? kind : nil, isCurrent: isCurrent
-        )
-    }
-
-    /// `[0x01][type][size hi][size lo][payload]`, then continuations: Frame's are
-    /// `[0x01][type][payload]`, Halo's `[0x01][0x7F][type][payload]`, so a
-    /// continuation can never be mistaken for the first packet of a message.
-    nonisolated static func packets(
-        _ type: BrilliantMessageType, _ payload: Data, maxWrite: Int, halo: Bool = false
-    ) throws -> [Data] {
-        guard maxWrite > 4 else { throw BrilliantError.notConnected }
-        guard payload.count <= 0xFFFF else { throw BrilliantError.payloadTooLarge }
-        let prefix = Data([BrilliantMessageType.rawDataPrefix.rawValue, type.rawValue])
-        let continuation = halo
-            ? Data([BrilliantMessageType.rawDataPrefix.rawValue, BrilliantMessageType.continuation.rawValue, type.rawValue])
-            : prefix
-        var rest = payload[...]
-        var packets = [prefix + Data([UInt8(payload.count >> 8), UInt8(payload.count & 0xFF)]) + rest.prefix(maxWrite - 4)]
-        rest = rest.dropFirst(maxWrite - 4)
-        while !rest.isEmpty {
-            let room = maxWrite - continuation.count
-            packets.append(continuation + rest.prefix(room))
-            rest = rest.dropFirst(room)
-        }
-        return packets
-    }
-
-    /// One write at a time, in the order asked for.
-    private func write(_ data: Data, acknowledged: Bool) async throws {
-        try await write([data], acknowledged: acknowledged, resetType: nil)
-    }
-
-    /// Writes the packets of one message in turn, 5 ms apart, as one unit of the
-    /// serial write chain, so no other message's packet lands between them. When
-    /// `resetType` is set and a packet fails, the glasses are told to drop the
-    /// half message (0x7E) and the whole message is sent once more.
-    ///
-    /// With `yieldingTo`, the message first lets a sound write go out (see
-    /// `HaloSpeaker.yieldSlot`); that wait happens in its turn in the chain, so
-    /// messages still go out in the order asked for.
-    private func write(
-        _ packets: [Data], acknowledged: Bool, resetType: BrilliantMessageType?,
-        yieldingTo kind: HaloSpeaker.WriteClass? = nil, isCurrent: (@MainActor () -> Bool)? = nil
-    ) async throws {
+        let yielding = isHalo ? kind : nil
         let previous = lastWrite
-        let transport = self.transport
         let speaker = self.speaker
-        let queueFull = queueFullRetryDelays, busy = busyRetryDelays
+        let ble = self.ble
+        // One message at a time, in the order asked for. With `yielding`, the
+        // message first lets a sound write go out (see `HaloSpeaker.yieldSlot`);
+        // that wait happens in its turn, so messages still go out in order.
         let task = Task {
             _ = await previous?.result
             // Only a message that waited for sound can have been replaced meanwhile.
-            if let kind, await speaker.yieldSlot(for: kind), let isCurrent, !isCurrent() { return }
-            do {
-                try await Self.writeAll(packets, to: transport, acknowledged: acknowledged, queueFull: queueFull, busy: busy)
-            } catch {
-                guard let resetType, !Self.isLinkGone(error) else { throw error }
-                let reset = Data([
-                    BrilliantMessageType.rawDataPrefix.rawValue, BrilliantMessageType.resetPartial.rawValue,
-                    0, 1, resetType.rawValue
-                ])
-                try await Self.writeAll([reset], to: transport, acknowledged: acknowledged, queueFull: queueFull, busy: busy)
-                try await Self.writeAll(packets, to: transport, acknowledged: acknowledged, queueFull: queueFull, busy: busy)
-            }
+            if let yielding, await speaker.yieldSlot(for: yielding), let isCurrent, !isCurrent() { return }
+            try await ble.sendMessage(command.rawValue, payload)
         }
         lastWrite = task
         try await task.value
     }
 
-    private static func writeAll(
-        _ packets: [Data], to transport: GlassesTransport, acknowledged: Bool, queueFull: [Duration], busy: [Duration]
-    ) async throws {
-        for (index, packet) in packets.enumerated() {
-            if index > 0 { try await Task.sleep(for: .milliseconds(5)) }
-            try await retrying(queueFull: queueFull, busy: busy) {
-                try await transport.write(packet, acknowledged: acknowledged)
-            }
-        }
-    }
-
-    nonisolated private static func isLinkGone(_ error: Error) -> Bool {
-        if case BrilliantError.notConnected = error { return true }
-        return error is CancellationError
-    }
-
-    /// Runs `body`, trying again after each pause when the glasses say their
-    /// queue is full or they are busy. Any other error, or the last failure, is thrown.
-    private static func retrying(
-        queueFull: [Duration], busy: [Duration], _ body: @MainActor () async throws -> Void
-    ) async throws {
-        var queueFullTries = 0, busyTries = 0
-        while true {
-            do {
-                try await body()
-                return
-            } catch BrilliantError.glassesQueueFull where queueFullTries < queueFull.count {
-                try await Task.sleep(for: queueFull[queueFullTries])
-                queueFullTries += 1
-            } catch BrilliantError.busy where busyTries < busy.count {
-                try await Task.sleep(for: busy[busyTries])
-                busyTries += 1
-            }
-        }
-    }
-
-    private func received(_ data: Data) {
-        if data.first == BrilliantMessageType.rawDataPrefix.rawValue {
-            receivedMessage(Data(data.dropFirst()))
-            return
-        }
-        guard let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !text.isEmpty else { return }
-        if text == "0" || text == "1" {
-            if replyWaiter != nil { finishReply(.success(text == "0")) } else { replies.append(text == "0") }
-        } else {
-            lastLuaText = text
-            logEvent("Glasses: \(text)")
-        }
+    /// A printed line from the glasses. Replies to `ask` are taken by `BrilliantBle`.
+    private func printed(_ data: String) {
+        let text = data.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, text != "0", text != "1" else { return }
+        lastLuaText = text
+        logEvent("Glasses: \(text)")
     }
 
     private func receivedMessage(_ message: Data) {
-        guard let type = message.first else { return }
+        guard let code = message.first else { return }
         let payload = Data(message.dropFirst())
 
-        switch BrilliantMessageType(rawValue: type) {
-        case .appReady:
-            // Protocol 2 and later: [protocol][capabilities][version]. Protocol 1: [protocol][version].
-            if let version = payload.first, version >= 2, payload.count >= 2 {
+        switch KitReport(rawValue: code) {
+        case .ack:
+            break   // data.lua's acknowledgements, counted by BrilliantBle
+
+        case .ready:
+            // [protocol][capabilities][version]. A program older than this kit's is replaced.
+            if let version = payload.first, version >= kitProtocolVersion, payload.count >= 2 {
                 capabilities = HaloCapabilities(rawValue: payload[payload.startIndex + 1])
                 firmwareVersion = String(data: payload.dropFirst(2), encoding: .utf8)
                 programIsStale = false
             } else {
                 capabilities = []
-                firmwareVersion = String(data: payload.dropFirst(), encoding: .utf8)
+                firmwareVersion = nil
                 programIsStale = true
             }
             forgetMicrophoneStream()   // a program that just started has its microphone off
@@ -1255,7 +1078,7 @@ public final class BrilliantManager {
             if let firmwareAdvice { logEvent(firmwareAdvice) }
             finishReady(.success(()))
 
-        case .batteryStatus:
+        case .battery:
             // [level][charging]; level 0 is unknown, so the last one stays.
             if let level = payload.first, level > 0 { batteryLevel = Int(level) }
             // Firmware that cannot tell sends 0, which is not "not charging".
@@ -1265,15 +1088,24 @@ public final class BrilliantManager {
             batteryUpdatedAt = Date()
             onBatteryChanged?(batteryLevel, isCharging)
 
-        case .audioDataNonFinal, .audioDataFinal:
-            heardFromMicrophone(payload)
-            if type == BrilliantMessageType.audioDataFinal.rawValue {
-                micDecoder.reset()
-                micStartedByGlasses = false   // the glasses stopped it
+        case .micStarted:
+            micStreamIsLC3 = payload.first == HaloMicrophoneCodec.lc3.rawValue
+            micDecoder.reset()
+
+        case .micData:
+            if isHalo, micStreamIsLC3 {
+                heardFromMicrophone(micDecoder.decode(frames: payload))
+            } else {
+                heardFromMicrophone(payload)
             }
 
-        case .audioLC3:
-            heardFromMicrophone(micDecoder.decode(packet: payload))
+        case .micGap:
+            if micStreamIsLC3 { heardFromMicrophone(micDecoder.conceal(frames: Int(payload.first ?? 0))) }
+
+        case .micEnd:
+            heardFromMicrophone(payload)
+            micDecoder.reset()
+            micStartedByGlasses = false   // the glasses stopped it
 
         case .standbyEntered:
             enteredStandby(charging: payload.first)
@@ -1288,39 +1120,50 @@ public final class BrilliantManager {
             photo.append(payload)
 
         case .photoEnd:
-            let expected = payload.count == 4 ? payload.reduce(0) { $0 << 8 | Int($1) } : nil
-            let result = photo.finish(expected: expected)
+            photo.append(payload)   // the SDK allows a last piece here
+            let result = photo.finish()
             if case .success(let jpeg) = result {
                 logEvent("Photo received (\(jpeg.count) bytes)")
                 onPhotoData?(jpeg)
             }
             finishPhoto(result.mapError { $0 })
 
-        case .buttonEvent:
-            if let event = payload.first.flatMap(BrilliantButtonEvent.init) { pressed(event) }
+        case .click:
+            if let click = payload.first.flatMap(ClickType.init) { clicked(click) }
+
+        case .tap:
+            // Halo: [1 single, 2 double, 3 triple]. Frame's SDK tap.lua sends no kind: one tap.
+            tapped(Int(payload.first ?? 1))
 
         case .notice:
             noticed(code: payload.first ?? 0, text: String(decoding: payload.dropFirst(), as: UTF8.self))
 
-        default:
-            logEvent("Unknown message 0x\(String(type, radix: 16)) (\(message.count) bytes)")
+        case nil where code == 0x0A && readyWaiter != nil && (payload.first ?? 0) < kitProtocolVersion:
+            // READY from a kit program before 0.11 (protocol 1 or 2): replace it.
+            capabilities = []
+            programIsStale = true
+            logEvent("The glasses run an older kit program")
+            finishReady(.success(()))
+
+        case nil:
+            logEvent("Unknown message 0x\(String(code, radix: 16)) (\(message.count) bytes)")
         }
     }
 
-    private func pressed(_ event: BrilliantButtonEvent) {
-        logEvent("Glasses: \(event)")
-        let handler: (() -> Void)? = switch event {
-        case .singleClick: onButtonSingle
-        case .doubleClick: onButtonDouble
-        case .longClick: onButtonLong
-        case .tap: onTap
-        case .doubleTap, .tripleTap: nil
-        }
+    private func clicked(_ click: ClickType) {
+        logEvent("Glasses: \(click) press")
         // Otherwise the lens says the phone is not answering.
-        if isHalo, event.rawValue <= BrilliantButtonEvent.longClick.rawValue {
-            Task { try? await send(.buttonSeen, Data()) }
+        if isHalo { Task { try? await send(.buttonSeen, Data()) } }
+        switch click {
+        case .single: onButtonSingle?()
+        case .double: onButtonDouble?()
+        case .long: onButtonLong?()
         }
-        handler?()
+    }
+
+    private func tapped(_ taps: Int) {
+        logEvent("Glasses: \(taps) tap\(taps == 1 ? "" : "s")")
+        if taps == 1 { onTap?() }
     }
 
     /// The glasses' microphone stream ended without MIC_END: the next "on" starts afresh.
@@ -1399,6 +1242,11 @@ public enum BrilliantError: Error, LocalizedError {
     case glassesQueueFull
     /// The glasses could not start their speaker.
     case speakerFailed(String)
+    /// The glasses program could not take a message (data.lua answered with a
+    /// failure). Holds what the glasses printed last, if anything.
+    case messageFailed(String?)
+    /// A Lua command failed on the glasses. Holds the error they printed.
+    case luaError(String)
 
     /// A sentence for the user.
     public var errorDescription: String? {
@@ -1417,6 +1265,9 @@ public enum BrilliantError: Error, LocalizedError {
         case .photoFailed(let reason): return "The photo failed: \(reason)."
         case .glassesQueueFull: return "The glasses are catching up."
         case .speakerFailed(let reason): return "The glasses' speaker did not start: \(reason)."
+        case .messageFailed(let reason):
+            return "The glasses program could not take a message." + (reason.map { " (\($0))" } ?? "")
+        case .luaError(let reason): return "The glasses reported an error: \(reason)."
         }
     }
 }

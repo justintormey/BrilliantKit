@@ -4,18 +4,18 @@
 
 A native Swift package for building iPhone apps for Brilliant Labs **Halo** glasses: connect, show text, hear the microphone, take photos, and play sound on the glasses. Two separate, optional products hold a spoken conversation through them: `BrilliantGemini` with Google's Gemini Live, and `BrilliantElevenLabs` with an ElevenLabs agent. No third-party dependencies.
 
-Brilliant's own [brilliant_sdk](https://github.com/brilliantlabsAR/brilliant_sdk) covers Python, Flutter and the web; BrilliantKit is a Swift counterpart for iPhone apps. It is not a port and does not speak brilliant_sdk's messages: it runs its own program on the glasses (`halo_app.lua`, uploaded when you connect), and borrows brilliant_sdk's microphone and LC3 code.
+Brilliant's own [brilliant_sdk](https://github.com/brilliantlabsAR/brilliant_sdk) covers Python, Flutter and the web; BrilliantKit is its Swift counterpart for iPhone apps. It speaks the SDK's protocol: `BrilliantBle` and `BrilliantMsg` are Swift ports of the SDK's two Python layers, so a glasses program written for the SDK runs unchanged, and the SDK's Lua libraries are bundled. `BrilliantManager` sits on top with a ready-made glasses program (`halo_app.lua`, built on those libraries). Names, codes and the move from 0.10: [docs/protocol.md](docs/protocol.md).
 
 Unofficial. Not affiliated with or endorsed by Brilliant Labs or Google; product names belong to their owners.
 
 ## Status
 
-Version 0.10.0. It passes its tests in Brilliant's Halo emulator, and has held conversations with the real Gemini and ElevenLabs services, photos included, through that virtual Halo. **It has not yet run on a real Halo**, so the speaker, echo cancelling, standby and sound wake added in 0.8.0 are tested only in the emulator. The API may change before 1.0.
+Version 0.11.0. It passes its tests in Brilliant's Halo emulator, and has held conversations with the real Gemini and ElevenLabs services, photos included, through that virtual Halo. **It has not yet run on a real Halo**, so the speaker, echo cancelling, standby and sound wake added in 0.8.0 are tested only in the emulator. The API may change before 1.0.
 
 - Replies play from Halo's own speaker when the glasses can cancel their echo, so you can talk over a reply. Otherwise they play on the iPhone, and with its loudspeaker you cannot talk over a reply, because the glasses would hear it too. Headphones avoid this.
 - The glasses can sleep when idle and wake on the button or a voice (`standbyPolicy`, `enterStandby`, `onWake`), and report battery and charging.
 - Not working yet: drawing bitmaps on Halo.
-- Frame: the code is here but untested since 0.7.0, and your app must supply six Lua files that are not included: `data.min`, `battery.min`, `camera.min`, `code.min`, `plain_text.min` and `frame_app.min`, as `<name>.lua` files in the app bundle (its root, `Lua/` or `Resources/Lua/`). They are CitizenOneX's work: `frame_app.min` is in [frame_realtime_gemini_voicevision](https://github.com/brilliantlabsAR/frame_realtime_gemini_voicevision), the rest in the Flutter package [frame_msg](https://pub.dev/packages/frame_msg).
+- Frame: the code is here but untested since 0.7.0. The SDK's Lua libraries are bundled since 0.11.0, but your app must supply `frame_app.min.lua` (CitizenOneX's, in [frame_realtime_gemini_voicevision](https://github.com/brilliantlabsAR/frame_realtime_gemini_voicevision)) in the app bundle (its root, `Lua/` or `Resources/Lua/`). A library of the same name there replaces the bundled one.
 
 | | Status |
 |---|---|
@@ -40,7 +40,7 @@ Run [Athena](https://github.com/justintormey/athena) or your own app and [open a
 iOS 17 or newer, Xcode 26 or newer (Swift 6.2).
 
 ```swift
-.package(url: "https://github.com/justintormey/BrilliantKit", from: "0.10.0")
+.package(url: "https://github.com/justintormey/BrilliantKit", from: "0.11.0")
 ```
 
 Then add the products you use to your target:

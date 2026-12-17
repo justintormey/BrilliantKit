@@ -39,7 +39,7 @@ let package = Package(
             name: "BrilliantKit",
             dependencies: ["CLC3"],
             path: "Sources/BrilliantKit",
-            resources: [.copy("Resources/halo_app.lua")]
+            resources: [.copy("Resources/halo_app.lua"), .copy("Resources/sdk-lua")]
         ),
         // Internal, not a product: the glasses side of a spoken conversation that every
         // voice service shares (reply routing, the iPhone's audio, the lens, the
@@ -62,7 +62,8 @@ let package = Package(
         .testTarget(
             name: "BrilliantKitTests",
             dependencies: ["BrilliantKit", "BrilliantVoiceCore", "BrilliantGemini", "BrilliantElevenLabs", "CLC3"],
-            path: "Tests/BrilliantKitTests"
+            path: "Tests/BrilliantKitTests",
+            exclude: ["Fixtures"]
         )
     ]
 )

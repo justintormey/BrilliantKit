@@ -1,58 +1,49 @@
 import Foundation
 
-/// Turns Halo's LC3 microphone packets back into 16 kHz PCM.
+/// Turns Halo's LC3 microphone sound back into 16 kHz PCM.
 ///
-/// A packet is `[sequence][N × 40-byte LC3 frames]`. The sequence goes up by one
-/// per packet, wrapping at 256, and also when the glasses dropped the packet, so
-/// a gap means lost sound. The codec fills a gap with concealment, which keeps
-/// the timing right for whoever listens to the result.
+/// Sound arrives as whole 40-byte LC3 frames on `KitReport.micData`, as the SDK
+/// sends it. When the glasses could not send some, they say how many frames were
+/// lost (`KitReport.micGap`), and the codec fills the gap with concealment, which
+/// keeps the timing right for whoever listens to the result.
 struct LC3MicDecoder {
     /// The most concealment added for one gap: 300 ms. A longer gap is not worth
     /// covering with invented sound.
     static let maxConcealedFrames = 30
 
     private var decoder: LC3Decoder?
-    private var lastSequence: UInt8?
-    private var lastFramesPerPacket = 1
 
-    /// The PCM (Int16, little-endian, 16 kHz mono) for one packet, after any concealment
-    /// for packets lost before it. Empty for a packet with no whole frame.
-    mutating func decode(packet: Data) -> Data {
-        let configuration = LC3Configuration.halo
-        let frameBytes = configuration.bytesPerFrame
-        guard let sequence = packet.first else { return Data() }
-        let body = packet.dropFirst()
-        let frames = body.count / frameBytes
-        guard frames > 0 else { return Data() }
-        if decoder == nil { decoder = try? LC3Decoder(configuration) }
-        guard let decoder else { return Data() }
-
+    /// The PCM (Int16, little-endian, 16 kHz mono) for whole LC3 frames. A part
+    /// frame at the end is ignored; the glasses only send whole ones.
+    mutating func decode(frames data: Data) -> Data {
+        let frameBytes = LC3Configuration.halo.bytesPerFrame
+        let count = data.count / frameBytes
+        guard count > 0, let decoder = ready() else { return Data() }
         var pcm = Data()
-        if let last = lastSequence {
-            // A step backwards (more than half the range) is not a gap.
-            let gap = Int(sequence &- last &- 1)
-            if gap > 0, gap < 128 {
-                for _ in 0..<min(gap * lastFramesPerPacket, Self.maxConcealedFrames) {
-                    pcm += Self.frame(decoder, nil)
-                }
-            }
-        }
-        lastSequence = sequence
-        lastFramesPerPacket = frames
-
-        var at = body.startIndex
-        for _ in 0..<frames {
-            pcm += Self.frame(decoder, Data(body[at..<at + frameBytes]))
+        var at = data.startIndex
+        for _ in 0..<count {
+            pcm += Self.frame(decoder, Data(data[at..<at + frameBytes]))
             at += frameBytes
         }
+        return pcm
+    }
+
+    /// Concealment for `frames` lost frames, at most `maxConcealedFrames`.
+    mutating func conceal(frames: Int) -> Data {
+        guard frames > 0, let decoder = ready() else { return Data() }
+        var pcm = Data()
+        for _ in 0..<min(frames, Self.maxConcealedFrames) { pcm += Self.frame(decoder, nil) }
         return pcm
     }
 
     /// Forgets the stream. Called at every microphone start and end, and when the link drops.
     mutating func reset() {
         decoder = nil
-        lastSequence = nil
-        lastFramesPerPacket = 1
+    }
+
+    private mutating func ready() -> LC3Decoder? {
+        if decoder == nil { decoder = try? LC3Decoder(LC3Configuration.halo) }
+        return decoder
     }
 
     /// One frame, or silence if the codec fails, so the length stays right.

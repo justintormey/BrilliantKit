@@ -3,28 +3,33 @@
 -- the button, and sleeps in standby when idle. Written against halo-firmware
 -- 0.8.35. Frame uses its own program.
 --
--- Phone to glasses: [type][size hi][size lo][payload], usually in one Bluetooth
--- write. A longer message goes on in [0x7F][type][more payload] writes.
--- Glasses to phone: [type][payload]. Types match BrilliantMessageType in Swift.
+-- It speaks brilliant_sdk's protocol, on the SDK's own data.lua and camera.lua
+-- (vendored unmodified, BSD-3-Clause, THIRD_PARTY_NOTICES.md). Phone to
+-- glasses: data.lua's framing, every packet acknowledged. Glasses to phone:
+-- [code][payload]. A code the SDK uses keeps the SDK's meaning; 0x80 to 0x9F are
+-- the kit's own. The table: KitCommand and KitReport in Swift, docs/protocol.md.
 -- READY is [protocol][capabilities][firmware version].
 --
 -- Replies play through the speaker as one LC3 stream per conversation: the
 -- phone writes LC3 frames to the audio characteristic and the firmware plays
 -- them. This program only starts, stops and flushes that stream.
 
-local PROTOCOL = 2
+local data = require('data.min')
+local camera = require('camera.min')
 
-local MIC_DATA, MIC_END, MIC_LC3 = 0x05, 0x06, 0x11
-local PHOTO_DATA, PHOTO_END = 0x07, 0x08
-local BUTTON, READY, BATTERY, NOTICE = 0x09, 0x0a, 0x0c, 0x0e
-local TAKE_PHOTO, SCREEN, BUTTON_SEEN, MIC = 0x0d, 0x21, 0x22, 0x30
-local PAN = 0x23
-local SPEAKER, SPEAKER_STATS = 0x31, 0x0f
-local STANDBY, WAKE, STANDBY_ENTERED, KEEPALIVE = 0x32, 0x33, 0x10, 0xfe
-local RESET_PARTIAL, CONT = 0x7e, 0x7f
+local PROTOCOL = 3
+
+-- Glasses to phone, SDK codes
+local MIC_DATA, MIC_END = 0x05, 0x06         -- audio.lua
+local TAP, CLICK, BATTERY = 0x09, 0x0b, 0x0c -- tap.lua, RxClick, battery.lua (plus a charging byte)
+-- Glasses to phone, the kit's own
+local READY, NOTICE, SPEAKER_STATS, STANDBY_ENTERED, KEEPALIVE = 0x90, 0x91, 0x92, 0x93, 0x94
+local MIC_GAP, MIC_STARTED = 0x95, 0x96
+-- Phone to glasses: TxCaptureSettings (camera.lua), then the kit's own
+local TAKE_PHOTO = 0x0d
+local SCREEN, BUTTON_SEEN, PAN, MIC, SPEAKER, STANDBY, WAKE = 0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86
 
 local NOTICE_PHOTO_FAILED, NOTICE_MIC_LOST, NOTICE_STOPPED, NOTICE_SPEAKER_FAILED, NOTICE_LENS = 1, 2, 3, 4, 5
-local QUALITY = { [0] = 'VERY_LOW', 'LOW', 'MEDIUM', 'HIGH', 'VERY_HIGH' }
 local COLORS = { [0] = 0xFFFFFF, 0x4DD2FF, 0xFFB000, 0xFF5050, 0x9A9A9A }
 local ROW_HEIGHT = 20
 local LC3_FRAME = 40 -- bytes in one 10 ms LC3 frame at 16 kHz and 32 kbps
@@ -38,13 +43,12 @@ local WAKE_MIC_LIMIT = rawget(_G, 'HALO_WAKE_MIC') or 5 -- a microphone started 
 local ARM_SETTLE, DISARM_SETTLE, EARLY_AAD = 0.25, 0.35, 1.0
 local WAKE_CODE = { timeout = 0, microphone = 1, button = 2 } -- anything else is 4; 'imu' is a heartbeat
 
-local inbox, outbox = {}, {}
-local partials = {} -- [type] = { size, data, give_up }: half a message, one per type
+local inbox, outbox = {}, {} -- inbox: {code, payload} from data.lua; outbox: {code, byte} to send
 local rows = {}
 local lens_on = false
 local mic_on = false
 local mic_running = nil -- the running microphone's rate, codec and echo flags
-local mic_lc3, mic_seq, mic_carry = false, 0, ''
+local mic_lc3, mic_lost, mic_carry = false, 0, ''
 local speaker_on, speaker_cfg = false, nil
 local photo = nil
 local press_deadline, message_until = nil, nil
@@ -79,7 +83,7 @@ local function send(data, patience)
 end
 
 -- Even, and small enough that each packet is one link-layer packet.
--- From brilliant_msg's audio.lua by CitizenOneX, BSD-3-Clause (THIRD_PARTY_NOTICES.md).
+-- From the SDK's audio.lua by CitizenOneX, BSD-3-Clause (THIRD_PARTY_NOTICES.md).
 local function chunk_size()
     local size = math.min(frame.bluetooth.max_length() - 1, 240)
     return size - size % 2
@@ -185,9 +189,9 @@ local function mic_config(rate, codec, flags)
     return { sample_rate = rate, bit_depth = 16, channels = 1 }
 end
 
--- Whole LC3 frames that fit in one packet after the type and sequence bytes.
+-- Whole LC3 frames that fit in one packet after the code byte.
 local function lc3_packet_bytes()
-    return math.max(LC3_FRAME, (math.min(frame.bluetooth.max_length() - 2, 240) // LC3_FRAME) * LC3_FRAME)
+    return math.max(LC3_FRAME, (math.min(frame.bluetooth.max_length() - 1, 240) // LC3_FRAME) * LC3_FRAME)
 end
 
 local function stop_mic()
@@ -226,7 +230,9 @@ local function start_mic(rate, codec, flags, retry_window)
     mic_on = ok
     if ok then
         mic_running = wanted
-        mic_lc3, mic_seq, mic_carry = codec == 1, 0, ''
+        mic_lc3, mic_lost, mic_carry = codec == 1, 0, ''
+        -- Says how the sound that follows on MIC_DATA is coded.
+        send(string.char(MIC_STARTED, codec, rate // 1000), 0.5)
         if codec == 1 then
             -- start{} already set these; asked again in case a firmware ignores the fields
             if flags & 1 == 1 and frame.microphone.aec then try(frame.microphone.aec, true) end
@@ -260,9 +266,11 @@ local function pump_mic()
             local whole = #data - #data % LC3_FRAME
             mic_carry = data:sub(whole + 1)
             if whole > 0 then
-                send(string.char(MIC_LC3, mic_seq) .. data:sub(1, whole), 0.1)
-                -- Counted even when the send is dropped, so the phone sees the gap.
-                mic_seq = (mic_seq + 1) & 0xFF
+                -- Frames that could not go out are counted, so the phone can fill the gap.
+                if mic_lost > 0 and send(string.char(MIC_GAP, math.min(255, mic_lost)), 0.02) then mic_lost = 0 end
+                if not send(string.char(MIC_DATA) .. data:sub(1, whole), 0.1) then
+                    mic_lost = mic_lost + whole // LC3_FRAME
+                end
             end
         else
             send(string.char(MIC_DATA) .. sound, 0.1)
@@ -304,6 +312,7 @@ local function stop_speaker()
 end
 
 local send_speaker_stats -- defined below; a flush answers with it
+local take_messages, forget_partials -- defined below; standby uses them
 
 -- For Hush and talking over a reply: stop() empties the firmware's 8 KB ring.
 local function flush_speaker()
@@ -335,15 +344,22 @@ local function end_photo(err)
     if err then notice(NOTICE_PHOTO_FAILED, err) end
 end
 
-local function start_photo(quality)
+-- payload is TxCaptureSettings, read by the SDK's camera.lua.
+local function start_photo(payload)
     if photo then return end
-    photo = { quality = QUALITY[quality] or 'MEDIUM', stage = 'wake', sent = 0, give_up = now() + 10 }
+    local ok, settings = try(camera.parse_capture_settings, payload)
+    if not ok or not settings.quality then
+        notice(NOTICE_PHOTO_FAILED, 'bad capture settings')
+        return
+    end
+    photo = { settings = settings, stage = 'wake', give_up = now() + 10 }
     tone(21)
-    local ok, err = try(frame.camera.power_save, false)
-    if not ok then end_photo(err) end
+    local woke, err = try(frame.camera.power_save, false)
+    if not woke then end_photo(err) end
 end
 
 -- Does a little of the photo and returns, so the microphone keeps running.
+-- camera.lua sends it: PHOTO_DATA (0x07) pieces, then an empty PHOTO_END (0x08).
 local function pump_photo()
     if now() > photo.give_up then
         end_photo('timed out')
@@ -352,25 +368,11 @@ local function pump_photo()
     local ok, err = try(function()
         if photo.stage == 'wake' then
             if not frame.camera.is_awake or frame.camera.is_awake() then
-                frame.camera.capture({ resolution = 640, quality = photo.quality })
-                photo.stage = 'develop'
+                camera.start_capture(photo.settings)
+                photo.stage = 'send'
             end
-        elseif photo.stage == 'develop' then
-            if frame.camera.image_ready() then photo.stage = 'send' end
-        else
-            for _ = 1, 6 do
-                local data = frame.camera.read(chunk_size())
-                if data == nil then
-                    if not send(string.char(PHOTO_END) .. string.pack('>I4', photo.sent), 2) then
-                        error('link too slow')
-                    end
-                    photo.stage = 'done'
-                    return
-                elseif data ~= '' then
-                    if not send(string.char(PHOTO_DATA) .. data, 2) then error('link too slow') end
-                    photo.sent = photo.sent + #data
-                end
-            end
+        elseif not camera.send_pending(6) then
+            photo.stage = 'done'
         end
     end)
     if not ok then
@@ -415,7 +417,8 @@ local function standby(sound_wake, listen_on_wake)
     stop_speaker()
     if photo then end_photo() end
     blank_lens()
-    message_until, press_deadline, partials = nil, nil, {}
+    message_until, press_deadline = nil, nil
+    forget_partials()
     send(string.char(STANDBY_ENTERED, charging() and 1 or 0), 1)
     local last_battery = now()
     while true do
@@ -428,8 +431,9 @@ local function standby(sound_wake, listen_on_wake)
         end
         -- Callbacks ran during the settle sleeps: a message or a press then wakes it
         -- as it would have from standby. A message is kept; taps do not wake.
+        take_messages()
         local pressed = false
-        for _, code in ipairs(outbox) do pressed = pressed or code <= 3 end
+        for _, event in ipairs(outbox) do pressed = pressed or event[1] == CLICK end
         local src
         if #inbox > 0 then
             src = 'ble'
@@ -501,12 +505,15 @@ end
 
 -- Callbacks run between any two instructions, so they only queue.
 -- The press that woke the glasses is not also a press.
-local function queue_button(code)
+local function queue_click(kind)
     return function()
         if ignore_presses_until and now() < ignore_presses_until then return end
-        outbox[#outbox + 1] = code
+        outbox[#outbox + 1] = { CLICK, kind }
     end
 end
+
+-- The tap kinds tap.lua sends.
+local TAP_KINDS = { single = 1, double = 2, triple = 3 }
 
 local function handle(kind, payload)
     if kind == SCREEN then
@@ -521,7 +528,7 @@ local function handle(kind, payload)
             stop_mic()
         end
     elseif kind == TAKE_PHOTO then
-        start_photo(payload:byte(1))
+        start_photo(payload)
     elseif kind == BUTTON_SEEN then
         press_deadline = nil
     elseif kind == SPEAKER then
@@ -559,44 +566,14 @@ local function handle(kind, payload)
     -- WAKE needs nothing: any write wakes standby
 end
 
--- One Bluetooth write. A first packet is [type][size hi][size lo][payload];
--- a continuation is [CONT][type][more payload], so it can never pass for a
--- first packet. Half messages are kept per type, so a message of another type
--- between two packets disturbs nothing.
-local function receive(message)
-    local kind = message:byte(1)
-    if not kind then return end
-    if kind == RESET_PARTIAL then -- [0x7E][0][1][type]
-        local target = message:byte(4)
-        if target then partials[target] = nil end
-        return
-    end
-    if kind == CONT then
-        local target = message:byte(2)
-        local partial = target and partials[target]
-        if not partial or now() > partial.give_up then
-            if target then partials[target] = nil end
-            return
-        end
-        partial.data = partial.data .. message:sub(3)
-        if #partial.data == partial.size then
-            partials[target] = nil
-            handle(target, partial.data)
-        elseif #partial.data > partial.size then
-            partials[target] = nil -- longer than it said: dropped
-        end
-        return
-    end
-    if #message < 3 then return end
-    local size = message:byte(2) << 8 | message:byte(3)
-    local payload = message:sub(4)
-    partials[kind] = nil -- a new first packet replaces a half message
-    if #payload == size then
-        handle(kind, payload)
-    elseif #payload < size then
-        partials[kind] = { size = size, data = payload, give_up = now() + 2 }
-    end
-    -- longer than its size: damaged, ignored
+-- Whole messages data.lua has put together, in the order they came.
+function take_messages() -- assigns the local declared above standby()
+    for _, item in ipairs(data.process_raw_items()) do inbox[#inbox + 1] = item end
+end
+
+-- Half messages from a link or a sleep that ended are dropped.
+function forget_partials() -- assigns the local declared above standby()
+    for code in pairs(data.app_data_accum) do data.app_data_accum[code] = nil end
 end
 
 local function phone_gone()
@@ -608,7 +585,9 @@ local function phone_gone()
     end
     if photo then end_photo() end
     stop_speaker()
-    inbox, outbox, partials, press_deadline = {}, {}, {}, nil
+    take_messages()
+    forget_partials()
+    inbox, outbox, press_deadline = {}, {}, nil
     if was_busy or next(rows) then local_message('PHONE LOST', 'WAITING') end
 end
 
@@ -617,16 +596,18 @@ local function step()
     if connected and not linked then phone_gone() end
     connected = linked
 
+    take_messages()
     while #inbox > 0 do
         last_activity = now()
-        receive(table.remove(inbox, 1))
+        local item = table.remove(inbox, 1)
+        handle(item[1], item[2])
     end
 
     if #outbox > 0 then last_activity = now() end
     while #outbox > 0 do
-        local code = table.remove(outbox, 1)
-        if linked and send(string.char(BUTTON, code), 1) then
-            if code <= 3 then press_deadline = now() + 4 end
+        local event = table.remove(outbox, 1)
+        if linked and send(string.char(event[1], event[2]), 1) then
+            if event[1] == CLICK then press_deadline = now() + 4 end
         else
             local_message('NO PHONE', 'CONNECTED')
         end
@@ -685,12 +666,11 @@ local function forget_callbacks()
 end
 
 local function run()
-    frame.bluetooth.receive_callback(function(data) inbox[#inbox + 1] = data end)
-    frame.button.single(queue_button(1))
-    frame.button.double(queue_button(2))
-    frame.button.long(queue_button(3))
-    local taps = { single = 4, double = 5, triple = 6 }
-    try(frame.imu.tap_callback, function(kind) outbox[#outbox + 1] = taps[kind] or 4 end)
+    -- data.lua registered its own receive callback when it was required.
+    frame.button.single(queue_click(1))
+    frame.button.double(queue_click(2))
+    frame.button.long(queue_click(3))
+    try(frame.imu.tap_callback, function(kind) outbox[#outbox + 1] = { TAP, TAP_KINDS[kind] or 1 } end)
 
     try(frame.camera.power_save, true)
     -- The echo canceller's tuning is shared by every program; start from the defaults.

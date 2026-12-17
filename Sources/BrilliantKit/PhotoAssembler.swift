@@ -8,12 +8,9 @@ struct PhotoAssembler {
 
     mutating func append(_ chunk: Data) { bytes.append(chunk) }
 
-    /// `expected` is the length the glasses say they sent, when they say.
-    mutating func finish(expected: Int?) -> Result<Data, BrilliantError> {
+    /// The JPEG, or `photoFailed` when it does not start and end like one.
+    mutating func finish() -> Result<Data, BrilliantError> {
         defer { bytes = Data() }
-        if let expected, expected != bytes.count {
-            return .failure(.photoFailed("part of the picture was lost"))
-        }
         guard bytes.starts(with: [0xFF, 0xD8]), bytes.suffix(2).elementsEqual([0xFF, 0xD9]) else {
             return .failure(.photoFailed("the picture was damaged"))
         }

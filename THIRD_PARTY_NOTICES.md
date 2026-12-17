@@ -6,9 +6,12 @@ BrilliantKit is MIT licensed, except for the parts below: code derived from work
 
 | Here | From |
 |---|---|
-| `Sources/BrilliantKit/GeminiRealtimeClient.swift` | `gemini_realtime.dart` and `audio_data_extractor.dart` in [frame_realtime_gemini_voicevision](https://github.com/brilliantlabsAR/frame_realtime_gemini_voicevision) (2024) |
+| `Sources/BrilliantGemini/GeminiRealtimeClient.swift` | `gemini_realtime.dart` and `audio_data_extractor.dart` in [frame_realtime_gemini_voicevision](https://github.com/brilliantlabsAR/frame_realtime_gemini_voicevision) (2024) |
 | `Sources/BrilliantKit/AudioUpsampler.swift`, `upsample8kTo16k` | `audio_upsampler.dart` in the same project (2024) |
 | `Sources/BrilliantKit/Resources/halo_app.lua`, `chunk_size` | `audio.lua` in `brilliant_msg`, part of [brilliant_sdk](https://github.com/brilliantlabsAR/brilliant_sdk) (2025) |
+| `Sources/BrilliantKit/Resources/sdk-lua/*.lua`, unmodified (see its `VENDORED.md`) | `brilliant_msg/lua/` in [brilliant_sdk](https://github.com/brilliantlabsAR/brilliant_sdk), commit `88255834` (2025) |
+| `Tests/BrilliantKitTests/Fixtures/plain_text_frame_app.lua`, unmodified | `brilliant_msg/examples/lua/` in [brilliant_sdk](https://github.com/brilliantlabsAR/brilliant_sdk), commit `88255834` (2025) |
+| `BrilliantBle`, `BrilliantMsg` and the `Tx*`/`Rx*` message types: Swift ports of the API and wire format | `brilliant_ble` and `brilliant_msg` in the same project (2025) |
 
 ```
 BSD 3-Clause License

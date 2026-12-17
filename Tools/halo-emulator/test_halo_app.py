@@ -12,19 +12,41 @@ import pytest
 from halo_ext import ExtHaloEmulator as HaloEmulator
 from PIL import Image
 
-APP = Path(__file__).parents[2] / "Sources/BrilliantKit/Resources/halo_app.lua"
+RESOURCES = Path(__file__).parents[2] / "Sources/BrilliantKit/Resources"
+APP = RESOURCES / "halo_app.lua"
+LIBS = [RESOURCES / "sdk-lua" / name for name in ("data.min.lua", "camera.min.lua")]
+# Glasses to phone: the SDK's codes, then the kit's own (KitReport in Swift)
+ACK = 0x01
 MIC_DATA, MIC_END, PHOTO_DATA, PHOTO_END = 5, 6, 7, 8
-MIC_LC3 = 0x11
-BUTTON, READY, BATTERY, NOTICE = 9, 0x0A, 0x0C, 0x0E
-TAKE_PHOTO, SCREEN, BUTTON_SEEN, MIC = 0x0D, 0x21, 0x22, 0x30
-RESET_PARTIAL, CONT = 0x7E, 0x7F
-SPEAKER, SPEAKER_STATS = 0x31, 0x0F
-STANDBY, WAKE, STANDBY_ENTERED, KEEPALIVE = 0x32, 0x33, 0x10, 0xFE
-PAN = 0x23
+TAP, CLICK, BATTERY = 0x09, 0x0B, 0x0C
+READY, NOTICE, SPEAKER_STATS, STANDBY_ENTERED, KEEPALIVE = 0x90, 0x91, 0x92, 0x93, 0x94
+MIC_GAP, MIC_STARTED = 0x95, 0x96
+# Phone to glasses: TxCaptureSettings, then the kit's own (KitCommand in Swift)
+TAKE_PHOTO = 0x0D
+SCREEN, BUTTON_SEEN, PAN, MIC, SPEAKER, STANDBY, WAKE = 0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86
+# TxCaptureSettings(resolution=640, quality_index=2).pack()
+PHOTO = bytes([2, 0x01, 0x40, 0x00, 0x8C, 0])
+
+
+def install(emu):
+    """The program and the SDK libraries it requires, as BrilliantManager uploads them."""
+    for path in [APP, *LIBS]:
+        emu.load_file(path)
 
 
 def message(kind, payload=b""):
+    """One packet: data.lua's first packet, [code][size hi][size lo][payload]."""
     return bytes([kind]) + struct.pack(">H", len(payload)) + payload
+
+
+def sdk_packets(kind, payload, packet_size):
+    """A message as brilliant_ble's send_message() splits it, without the 0x01 marker."""
+    packets = [bytes([kind]) + struct.pack(">H", len(payload)) + payload[:packet_size - 3]]
+    rest = payload[packet_size - 3:]
+    while rest:
+        packets.append(bytes([kind]) + rest[:packet_size - 1])
+        rest = rest[packet_size - 1:]
+    return packets
 
 
 def screen(*rows):
@@ -44,10 +66,13 @@ def until(check, seconds=3.0):
 # Every test runs the program under a strict _G: reading or creating a global
 # that does not exist is an error. A local used above its declaration compiles
 # to a global read, which on the glasses fails silently inside try().
+# The SDK's own libraries (vendored unmodified) set a few globals of their own.
+SDK_GLOBALS = ("rc", "err", "send_data", "update_if_present")
 STRICT_GLOBALS = """
+local sdk = {""" + ", ".join(f"{name} = true" for name in SDK_GLOBALS) + """}
 setmetatable(_G, {
-    __index = function(_, k) error('undefined global ' .. tostring(k), 2) end,
-    __newindex = function(_, k) error('new global ' .. tostring(k), 2) end,
+    __index = function(_, k) if sdk[k] then return nil end error('undefined global ' .. tostring(k), 2) end,
+    __newindex = function(t, k, v) if sdk[k] then rawset(t, k, v) return end error('new global ' .. tostring(k), 2) end,
 })
 """
 
@@ -62,7 +87,7 @@ class Halo:
     def __init__(self, sandbox, globals_lua="", before_start=None):
         self.printed = []
         self.emu = HaloEmulator(sandbox, print_handler=self.printed.append)
-        self.emu.load_file(APP)
+        install(self.emu)
         if before_start:
             before_start(self.emu)
         self.emu.start(boot(sandbox, "require('halo_app')\n", globals_lua))
@@ -70,6 +95,9 @@ class Halo:
 
     def sent(self, kind):
         return [p for p in self.emu.get_bluetooth_sent() if p and p[0] == kind]
+
+    def acks(self):
+        return [p for p in self.emu.get_bluetooth_sent() if p in (b"\x01\x00\x00", b"\x01\x00\x01")]
 
     def send(self, data):
         self.emu.inject_bluetooth_data(data)
@@ -93,22 +121,24 @@ def halo(tmp_path):
 
 def test_ready_message_and_battery(halo):
     ready = halo.sent(READY)[0]
-    assert ready[1] == 2
+    assert ready[1] == 3
     assert ready[2] & 0b10  # the emulator has an echo canceller
     assert ready[3:].decode() == "0.8.34-emulator"
     assert until(lambda: halo.sent(BATTERY))
     assert halo.sent(BATTERY)[0][1] == 85
 
 
-def test_each_press_and_tap_is_reported_once(halo):
+def test_each_press_and_tap_is_reported_once_with_sdk_codes(halo):
     halo.emu.inject_button_single()
     halo.emu.inject_button_double()
     halo.emu.inject_button_long()
     for kind in ("single", "double", "triple"):
         halo.emu.inject_imu_tap(kind)
-    assert until(lambda: len(halo.sent(BUTTON)) == 6)
+    assert until(lambda: len(halo.sent(CLICK)) == 3 and len(halo.sent(TAP)) == 3)
     time.sleep(0.2)
-    assert [p[1] for p in halo.sent(BUTTON)] == [1, 2, 3, 4, 5, 6]
+    # RxClick: [0x0B][1 single, 2 double, 3 long]; tap.lua: [0x09][1 single, 2 double, 3 triple]
+    assert halo.sent(CLICK) == [bytes([CLICK, 1]), bytes([CLICK, 2]), bytes([CLICK, 3])]
+    assert halo.sent(TAP) == [bytes([TAP, 1]), bytes([TAP, 2]), bytes([TAP, 3])]
 
 
 def test_second_screen_leaves_nothing_behind(halo):
@@ -145,11 +175,11 @@ def test_no_sound_until_the_mic_is_started_and_none_after(halo):
 def test_photo_arrives_whole_while_the_mic_runs(halo):
     halo.send(message(MIC, b"\x01\x10"))
     time.sleep(0.1)
-    halo.send(message(TAKE_PHOTO, b"\x02"))
+    halo.send(message(TAKE_PHOTO, PHOTO))
     halo.emu.inject_microphone_data(b"\x05\x06" * 4000)
     assert until(lambda: halo.sent(PHOTO_END), 8)
     jpeg = b"".join(p[1:] for p in halo.sent(PHOTO_DATA))
-    assert struct.unpack(">I", halo.sent(PHOTO_END)[0][1:])[0] == len(jpeg)
+    assert halo.sent(PHOTO_END) == [bytes([PHOTO_END])]  # empty, as camera.lua sends it
     assert Image.open(io.BytesIO(jpeg)).size == (640, 480)
     assert until(lambda: sum(len(p) - 1 for p in halo.sent(MIC_DATA)) == 8000)
     assert until(lambda: halo.emu._camera._active is False)
@@ -157,11 +187,11 @@ def test_photo_arrives_whole_while_the_mic_runs(halo):
 
 def test_failed_photo_says_so_and_the_next_one_works(halo):
     halo.emu.inject_camera_capture_error()
-    halo.send(message(TAKE_PHOTO, b"\x02"))
+    halo.send(message(TAKE_PHOTO, PHOTO))
     assert until(lambda: halo.sent(NOTICE))
     assert halo.sent(NOTICE)[0][1] == 1
     assert not halo.sent(PHOTO_END)
-    halo.send(message(TAKE_PHOTO, b"\x02"))
+    halo.send(message(TAKE_PHOTO, PHOTO))
     assert until(lambda: halo.sent(PHOTO_END), 8)
 
 
@@ -172,12 +202,12 @@ def test_phone_taking_the_mic_is_reported(halo):
     assert until(lambda: halo.sent(NOTICE))
     assert halo.sent(NOTICE)[0][1] == 2
     halo.emu.inject_button_single()
-    assert until(lambda: halo.sent(BUTTON))
+    assert until(lambda: halo.sent(CLICK))
 
 
 def test_losing_the_phone_stops_mic_and_camera(halo):
     halo.send(message(MIC, b"\x01\x10"))
-    halo.send(message(TAKE_PHOTO, b"\x02"))
+    halo.send(message(TAKE_PHOTO, PHOTO))
     time.sleep(0.1)
     halo.emu.set_bluetooth_connected(False)
     assert until(lambda: halo.emu._microphone._streaming is False)
@@ -188,7 +218,7 @@ def test_losing_the_phone_stops_mic_and_camera(halo):
 
 def test_unanswered_press_is_shown_and_answered_press_is_not(halo):
     halo.emu.inject_button_single()
-    assert until(lambda: halo.sent(BUTTON))
+    assert until(lambda: halo.sent(CLICK))
     halo.send(message(BUTTON_SEEN))
     time.sleep(4.5)
     assert not halo.lit()
@@ -200,7 +230,7 @@ def test_damaged_messages_are_ignored(halo):
     for junk in (b"", b"\x21", b"\x21\x00", b"\x21\x00\x09abc", b"\xff\x00\x00", screen((0, 0, 99, "X"))[:-1]):
         halo.send(junk)
     halo.emu.inject_button_single()
-    assert until(lambda: halo.sent(BUTTON))
+    assert until(lambda: halo.sent(CLICK))
 
 
 @pytest.mark.parametrize("error, crashed", [("interrupted", False), ("boom", True)])
@@ -210,7 +240,7 @@ def test_a_break_or_crash_leaves_nothing_on(tmp_path, error, crashed, calls_befo
     frame.bluetooth.is_connected or frame.sleep, with the mic and camera on."""
     printed = []
     emu = HaloEmulator(tmp_path, print_handler=printed.append)
-    emu.load_file(APP)
+    install(emu)
     emu.start(boot(tmp_path, f"""
         local sleep, left, started = frame.sleep, nil, false
         local send = frame.bluetooth.send
@@ -231,7 +261,7 @@ def test_a_break_or_crash_leaves_nothing_on(tmp_path, error, crashed, calls_befo
     sent = lambda kind: [p for p in emu.get_bluetooth_sent() if p and p[0] == kind]
     assert until(lambda: sent(READY)), printed
     emu.inject_bluetooth_data(message(MIC, b"\x01\x10"))
-    emu.inject_bluetooth_data(message(TAKE_PHOTO, b"\x02"))
+    emu.inject_bluetooth_data(message(TAKE_PHOTO, PHOTO))
     emu.inject_microphone_data(b"\x01\x02" * 50000)
     if crashed and calls_before != 1:
         time.sleep(1)  # a failed send is retried, so a crash there is survivable
@@ -256,10 +286,10 @@ def test_long_mixed_use(halo):
             halo.send(message(BUTTON_SEEN))
         if i % 30 == 0:
             before = len(halo.sent(PHOTO_END))
-            halo.send(message(TAKE_PHOTO, b"\x02"))
+            halo.send(message(TAKE_PHOTO, PHOTO))
             assert until(lambda: len(halo.sent(PHOTO_END)) == before + 1, 8)
         time.sleep(0.02)
-    assert until(lambda: len(halo.sent(BUTTON)) == 60)
+    assert until(lambda: len(halo.sent(CLICK)) == 60)
     assert until(lambda: sum(len(p) - 1 for p in halo.sent(MIC_DATA)) == 300 * 640)
     assert not halo.sent(NOTICE)
     assert halo.printed == []
@@ -273,6 +303,7 @@ def test_lc3_mic_sends_whole_frames_in_order(halo):
     assert mic.started_with == {"aec": True, "voice": True}  # start{} asks, not only the aec() after it
     assert mic._lc3_frame_bytes == 40
     assert 7 in halo.emu._sound.tones
+    assert halo.sent(MIC_STARTED) == [bytes([MIC_STARTED, 1, 16])]  # LC3 at 16 kHz follows
     sound = bytes((i * 37 + 11) % 256 for i in range(10 * 40 + 17))
     at = 0
     for size in (13, 61, 7, 99, 40, 1, 83, 113):  # reads that end mid-frame
@@ -280,32 +311,55 @@ def test_lc3_mic_sends_whole_frames_in_order(halo):
         at += size
         time.sleep(0.03)
     assert at == len(sound)
-    lc3 = lambda: halo.sent(MIC_LC3)
-    assert until(lambda: sum(len(p) - 2 for p in lc3()) == 400)
+    lc3 = lambda: halo.sent(MIC_DATA)
+    assert until(lambda: sum(len(p) - 1 for p in lc3()) == 400)
     time.sleep(0.2)
     packets = lc3()
-    assert all((len(p) - 2) % 40 == 0 and len(p) - 2 >= 40 for p in packets)
+    # The SDK's framing: [0x05][whole LC3 frames], as audio_duplex_sprites_frame_app.lua
+    assert all((len(p) - 1) % 40 == 0 and len(p) - 1 >= 40 for p in packets)
     assert all(len(p) <= halo.emu._bluetooth.max_length() for p in packets)
-    assert [p[1] for p in packets] == list(range(len(packets)))
-    assert b"".join(p[2:] for p in packets) == sound[:400]
-    assert not halo.sent(MIC_DATA)
+    assert b"".join(p[1:] for p in packets) == sound[:400]
+    assert not halo.sent(MIC_GAP)
     halo.send(message(MIC, b"\x00"))
     assert until(lambda: halo.sent(MIC_END))
 
 
-def test_lc3_mic_fills_packets_and_wraps_the_sequence(halo):
+def test_lc3_mic_fills_packets(halo):
     halo.send(message(MIC, bytes([1, 16, 1, 3])))
     assert until(lambda: halo.emu._microphone._streaming)
     sound = bytes(i % 251 for i in range(300 * 240))
     for at in range(0, len(sound), 4800):
         halo.emu.inject_microphone_data(sound[at:at + 4800])
         time.sleep(0.02)
-    assert until(lambda: sum(len(p) - 2 for p in halo.sent(MIC_LC3)) == len(sound), 8)
-    packets = halo.sent(MIC_LC3)
-    assert max(len(p) for p in packets) == 242  # 6 frames: as many as one packet holds
-    assert [p[1] for p in packets] == [i & 0xFF for i in range(len(packets))]
-    assert len(packets) > 256
-    assert b"".join(p[2:] for p in packets) == sound
+    assert until(lambda: sum(len(p) - 1 for p in halo.sent(MIC_DATA)) == len(sound), 8)
+    packets = halo.sent(MIC_DATA)
+    assert max(len(p) for p in packets) == 241  # 6 frames: as many as one packet holds
+    assert b"".join(p[1:] for p in packets) == sound
+
+
+def test_lc3_frames_that_cannot_go_are_counted(tmp_path):
+    """A send that fails for good is reported as a gap before the next frames."""
+    h = Halo(tmp_path, globals_lua="""
+        local send, since, done = frame.bluetooth.send, nil, false
+        frame.bluetooth.send = function(data)
+            if data:byte(1) == 0x05 and #data > 1 and not done then
+                since = since or frame.time.utc()
+                if frame.time.utc() - since < 0.3 then error('busy') end
+                done = true
+            end
+            return send(data)
+        end
+    """)
+    h.send(message(MIC, bytes([1, 16, 1, 3])))
+    assert until(lambda: h.emu._microphone._streaming)
+    h.emu.inject_microphone_data(bytes(40 * 6))   # one packet: lost
+    time.sleep(0.4)
+    h.emu.inject_microphone_data(bytes(40 * 2))   # the next one goes, after the gap report
+    assert until(lambda: h.sent(MIC_GAP), 3)
+    assert h.sent(MIC_GAP)[0] == bytes([MIC_GAP, 6])
+    sent = [p for p in h.emu.get_bluetooth_sent() if p[0] in (MIC_GAP, MIC_DATA)]
+    assert sent.index(h.sent(MIC_GAP)[0]) < sent.index(h.sent(MIC_DATA)[0])
+    h.emu.stop()
 
 
 def test_pcm_mic_unchanged_for_two_byte_message(halo):
@@ -316,7 +370,7 @@ def test_pcm_mic_unchanged_for_two_byte_message(halo):
     sound = bytes(range(256)) * 4
     halo.emu.inject_microphone_data(sound)
     assert until(lambda: b"".join(p[1:] for p in halo.sent(MIC_DATA)) == sound)
-    assert not halo.sent(MIC_LC3)
+    assert halo.sent(MIC_STARTED) == [bytes([MIC_STARTED, 0, 16])]  # PCM at 16 kHz
 
 
 def test_pcm_mic_with_four_byte_message_and_quiet_start(halo):
@@ -339,17 +393,19 @@ def test_lc3_mic_restarts_only_for_a_new_config(halo):
     time.sleep(0.2)
     assert mic.starts == 1 and not halo.sent(MIC_END)
     halo.emu.inject_microphone_data(b"\x09" * 70)
-    assert until(lambda: halo.sent(MIC_LC3))
+    assert until(lambda: halo.sent(MIC_DATA))
     halo.send(message(MIC, bytes([1, 16, 0, 0])))  # back to PCM: stopped, then started again
     assert until(lambda: mic.starts == 2)
     assert until(lambda: halo.sent(MIC_END))
     assert not mic._use_lc3 and not mic._aec
-    halo.send(message(MIC, bytes([1, 16, 1, 1])))  # LC3 again: the sequence and the half frame start over
+    halo.send(message(MIC, bytes([1, 16, 1, 1])))  # LC3 again: the half frame starts over
     assert until(lambda: mic.starts == 3)
     assert until(lambda: len(halo.sent(MIC_END)) == 2)
+    assert until(lambda: len(halo.sent(MIC_STARTED)) == 3)
+    count = len(halo.sent(MIC_DATA))
     halo.emu.inject_microphone_data(b"\x0a" * 40)
-    assert until(lambda: len(halo.sent(MIC_LC3)) == 2)
-    assert halo.sent(MIC_LC3)[1] == bytes([MIC_LC3, 0]) + b"\x0a" * 40
+    assert until(lambda: len(halo.sent(MIC_DATA)) == count + 1)
+    assert halo.sent(MIC_DATA)[-1] == bytes([MIC_DATA]) + b"\x0a" * 40
     assert mic._aec and not mic._voice
 
 
@@ -370,12 +426,7 @@ def test_no_stray_globals(tmp_path):
     assert "new global made_up" in printed[1]
 
 
-# Messages in more than one write -----------------------------------------
-
-
-def split(whole, at):
-    """A first packet of `at` bytes and the continuation with the rest."""
-    return whole[:at], bytes([CONT, whole[0]]) + whole[at:]
+# brilliant_sdk's framing, read by its own data.lua --------------------------
 
 
 def long_screen():
@@ -383,96 +434,98 @@ def long_screen():
 
 
 def drawn_alone(halo, data):
-    """What `data`, sent as one write onto a blank lens, lights."""
+    """What `data`, sent as one message onto a blank lens, lights."""
     halo.send(screen())
     assert until(lambda: not halo.lit())
-    halo.send(data)
+    for packet in data:
+        halo.send(packet)
     assert until(halo.lit)
     time.sleep(0.2)
     return halo.lit()
 
 
-def test_message_in_two_writes(halo):
-    whole = long_screen()
-    assert len(whole) > 200
-    first, rest = split(whole, 150)
-    halo.send(first)
+def body(whole):
+    return whole[3:]
+
+
+def test_message_in_packets_like_send_message(halo):
+    packets = sdk_packets(SCREEN, body(long_screen()), 100)
+    assert len(packets) == 3
+    halo.send(packets[0])
+    halo.send(packets[1])
     time.sleep(0.2)
-    assert not halo.lit()  # half a screen is not drawn
-    halo.send(rest)
+    assert not halo.lit()  # part of a screen is not drawn
+    halo.send(packets[2])
     assert until(halo.lit)
     time.sleep(0.2)
     lit = halo.lit()
-    assert lit == drawn_alone(halo, whole)
+    assert lit == drawn_alone(halo, [long_screen()])
 
 
-def test_continuation_that_looks_like_a_header(halo):
-    # The continuation's first two bytes, 00 and 26, are exactly the number of
-    # bytes after them: read as a first packet it would be a whole message.
-    rows = [(4, 60, 0, "HELLO WORLD"), (0, 26, 0, "ABCDEFGHIJ"), (0, 84, 0, "KLMNOPQRST")]
-    whole = screen(*rows)
-    at = 3 + 4 + len(rows[0][3])
-    first, rest = split(whole, at)
-    assert rest[2] == 0 and rest[3] == len(rest) - 4
-    halo.send(first)
-    halo.send(rest)
-    assert until(halo.lit)
-    time.sleep(0.2)
-    lit = halo.lit()
-    assert lit == drawn_alone(halo, whole)
-    # Sent on its own, a continuation is never drawn.
-    halo.send(screen())
-    assert until(lambda: not halo.lit())
-    halo.send(rest)
-    time.sleep(0.3)
-    assert not halo.lit()
+def test_every_packet_is_acknowledged(halo):
+    before = len(halo.acks())
+    packets = sdk_packets(SCREEN, body(long_screen()), 60)
+    for packet in packets:
+        halo.send(packet)
+    halo.send(message(BUTTON_SEEN))
+    assert until(lambda: len(halo.acks()) == before + len(packets) + 1)
+    assert set(halo.acks()) == {b"\x01\x00\x00"}  # data.lua's "taken"
 
 
-def test_other_types_between_packets(halo):
-    first, rest = split(long_screen(), 120)
-    halo.send(first)
+def test_other_codes_between_packets(halo):
+    packets = sdk_packets(SCREEN, body(long_screen()), 120)
+    halo.send(packets[0])
     halo.send(message(MIC, b"\x01\x10"))
-    halo.send(rest)
+    for packet in packets[1:]:
+        halo.send(packet)
     assert until(halo.lit)
     assert until(lambda: halo.emu._microphone._streaming)
 
 
-def test_reset_drops_half_message(halo):
-    first, rest = split(long_screen(), 150)
-    halo.send(first)
-    halo.send(message(RESET_PARTIAL, bytes([SCREEN])))
-    halo.send(rest)  # nothing to continue any more
+def test_a_half_message_from_a_lost_link_is_dropped(halo):
+    packets = sdk_packets(SCREEN, body(long_screen()), 100)
+    halo.send(packets[0])
+    time.sleep(0.2)
+    halo.emu.set_bluetooth_connected(False)
     time.sleep(0.3)
-    assert not halo.lit()
-    small = screen((100, 60, 0, "HI"))
-    halo.send(small)
+    halo.emu.set_bluetooth_connected(True)
+    time.sleep(0.2)
+    halo.send(screen((100, 60, 0, "HI")))  # whole; not taken as the rest of the old one
     assert until(halo.lit)
     time.sleep(0.2)
     lit = halo.lit()
     assert lit and all(60 <= y < 80 and x >= 100 for x, y in lit)
 
 
-def test_half_message_does_not_swallow_the_next_whole_one(halo):
-    first, rest = split(long_screen(), 150)
-    halo.send(first)
-    small = screen((100, 60, 0, "HI"))
-    halo.send(small)
-    assert until(halo.lit)
-    halo.send(rest)  # its first half was replaced, so this is dropped
-    time.sleep(0.3)
-    lit = halo.lit()
-    assert lit and all(60 <= y < 80 and x >= 100 for x, y in lit)
-
-
-def test_partial_expires_after_2s(halo):
-    first, rest = split(long_screen(), 150)
-    halo.send(first)
-    time.sleep(2.3)
-    halo.send(rest)
-    time.sleep(0.3)
-    assert not halo.lit()
-    halo.emu.inject_button_single()
-    assert until(lambda: halo.sent(BUTTON))  # still answering
+def test_ten_kilobytes_through_the_sdk_data_lua(tmp_path):
+    """The SDK's unmodified data.lua, under a tiny program, takes 10 KB intact."""
+    printed = []
+    emu = HaloEmulator(tmp_path, print_handler=printed.append)
+    install(emu)
+    emu.start(boot(tmp_path, """
+        local data = require('data.min')
+        print('ready')
+        while true do
+            for _, item in ipairs(data.process_raw_items()) do
+                local sum = 0
+                for i = 1, #item[2] do sum = (sum * 31 + item[2]:byte(i)) % 1000000007 end
+                print(item[1] .. ':' .. #item[2] .. ':' .. sum)
+            end
+            frame.sleep(0.005)
+        end
+    """))
+    assert until(lambda: "ready" in printed), printed
+    payload = bytes((i * 7 + 3) % 256 for i in range(10 * 1024))
+    packets = sdk_packets(0x42, payload, 243)
+    for packet in packets:
+        emu.inject_bluetooth_data(packet)
+    expected = 0
+    for byte in payload:
+        expected = (expected * 31 + byte) % 1000000007
+    assert until(lambda: f"66:{len(payload)}:{expected}" in printed, 5), printed[-3:]
+    acks = [p for p in emu.get_bluetooth_sent() if p == b"\x01\x00\x00"]
+    assert len(acks) == len(packets)
+    emu.stop()
 
 
 # Lens -------------------------------------------------------------------
@@ -636,14 +689,14 @@ def test_no_tone_while_speaker_streams(halo):
     halo.send(SPEAKER_START)
     assert until(lambda: halo.emu._speaker._streaming)
     halo.send(message(MIC, b"\x01\x10"))
-    halo.send(message(TAKE_PHOTO, b"\x02"))
+    halo.send(message(TAKE_PHOTO, PHOTO))
     assert until(lambda: halo.sent(PHOTO_END), 8)
     assert halo.emu._microphone._streaming
     assert halo.emu._sound.tones == []
     assert halo.emu._sound.asked == 0  # the program did not even try (0.8.33 would play over the stream)
     halo.send(message(SPEAKER, b"\x00"))
     assert until(lambda: not halo.emu._speaker._streaming)
-    halo.send(message(TAKE_PHOTO, b"\x02"))
+    halo.send(message(TAKE_PHOTO, PHOTO))
     assert until(lambda: halo.emu._sound.tones == [21])
 
 
@@ -808,7 +861,7 @@ def test_no_standby_while_a_photo_runs(tmp_path):
     # The picture never develops, so the photo runs until it gives up after 10 s.
     h = Halo(tmp_path, globals_lua="frame.camera.image_ready = function() return false end")
     h.send(idle_policy(1))
-    h.send(message(TAKE_PHOTO, b"\x02"))
+    h.send(message(TAKE_PHOTO, PHOTO))
     time.sleep(2.5)
     assert not h.sent(STANDBY_ENTERED) and not h.emu.in_standby
     finish(h)
@@ -826,7 +879,7 @@ def test_standby_failure_stays_awake(tmp_path):
     assert not aad_armed(h)
     assert keepalives(h, 4)  # the phone, told it sleeps, hears it is awake
     h.emu.inject_button_single()
-    assert until(lambda: h.sent(BUTTON))  # still answering
+    assert until(lambda: h.sent(CLICK))  # still answering
     finish(h)
 
 
@@ -871,10 +924,10 @@ def test_button_wake_is_not_also_a_press(halo):
     assert until(lambda: keepalives(halo, 2))
     halo.emu.inject_button_single()  # the same press, delivered again after the wake
     time.sleep(0.6)
-    assert not halo.sent(BUTTON)
+    assert not halo.sent(CLICK)
     assert not halo.emu._microphone._streaming  # listen on wake was off
     halo.emu.inject_button_single()  # a press after that counts
-    assert until(lambda: halo.sent(BUTTON))
+    assert until(lambda: halo.sent(CLICK))
 
 
 def test_no_sound_wake_on_charger(halo):
@@ -892,7 +945,7 @@ def test_no_sound_wake_on_charger(halo):
 def test_break_in_standby_leaves_nothing_on(tmp_path):
     printed = []
     emu = HaloEmulator(tmp_path, print_handler=printed.append)
-    emu.load_file(APP)
+    install(emu)
     emu.start(boot(tmp_path, """
         frame.standby = function() error('interrupted', 0) end
         require('halo_app')
