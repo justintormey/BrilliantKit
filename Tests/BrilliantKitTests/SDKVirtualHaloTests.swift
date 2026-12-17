@@ -107,10 +107,11 @@ final class SDKVirtualHaloTests: XCTestCase {
             """)
         msg.attachPrintResponseHandler { [unowned self] in printed.append($0.trimmingCharacters(in: .newlines)) }
         try await msg.startFrameApp()
-        let payload = Data((0..<10 * 1024).map { UInt8(($0 * 7 + 3) % 256) })
+        let bytes: [UInt8] = (0..<10_240).map { (i: Int) -> UInt8 in UInt8((i * 7 + 3) % 256) }
+        let payload = Data(bytes)
         try await msg.sendMessage(0x42, payload)
         try await msg.ble.waitForAcks()
-        let sum = payload.reduce(0) { ($0 * 31 + Int($1)) % 1_000_000_007 }
+        let sum: Int = bytes.reduce(0) { (total: Int, byte: UInt8) -> Int in (total * 31 + Int(byte)) % 1_000_000_007 }
         try await until("the whole message arrived") { self.printed.contains("66:\(payload.count):\(sum)") }
     }
 }

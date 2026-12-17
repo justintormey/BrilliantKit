@@ -69,7 +69,9 @@ final class SDKGoldenTests: XCTestCase {
         return (ble, recorder)
     }
 
-    private func payload(_ count: Int) -> Data { Data((0..<count).map { UInt8(($0 * 7 + 3) % 256) }) }
+    private func payload(_ count: Int) -> Data {
+        Data((0..<count).map { (i: Int) -> UInt8 in UInt8((i * 7 + 3) % 256) })
+    }
 
     func testFixturesComeFromTheVendoredCommit() throws {
         let vendored = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
