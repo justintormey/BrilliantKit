@@ -1,4 +1,10 @@
+import CoreGraphics
+import Foundation
+#if canImport(UIKit)
 import UIKit
+#elseif canImport(AppKit)
+import AppKit
+#endif
 
 /// Mic indicator state for the glasses HUD.
 ///
@@ -56,74 +62,16 @@ public enum HUDRenderer {
         width: Int = 240,
         height: Int = 96
     ) -> FrameBitmap {
-        let size = CGSize(width: width, height: height)
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = 1
-        format.opaque = true
-        let image = UIGraphicsImageRenderer(size: size, format: format).image { ctx in
-            let cg = ctx.cgContext
-            UIColor.black.setFill()
-            cg.fill(CGRect(origin: .zero, size: size))
-
-            let iconPt = CGFloat(height) * 0.60
-            let leftX = CGFloat(width) * 0.30
-            let rightX = CGFloat(width) * 0.70
-
-            func draw(_ symbol: String, centerX: CGFloat) {
-                let cfg = UIImage.SymbolConfiguration(pointSize: iconPt, weight: .semibold)
-                guard let img = UIImage(systemName: symbol, withConfiguration: cfg)?
-                    .withTintColor(.white, renderingMode: .alwaysOriginal) else { return }
-                let r = CGRect(
-                    x: centerX - img.size.width / 2,
-                    y: (CGFloat(height) - img.size.height) / 2,
-                    width: img.size.width,
-                    height: img.size.height
-                )
-                img.draw(in: r)
-            }
-
-            switch mic {
-            case .listening: draw("mic.fill", centerX: leftX)
-            case .muted:     draw("mic.slash.fill", centerX: leftX)
-            case .hidden:    break
-            }
-
-            switch camera {
-            case .idle:      draw("camera", centerX: rightX)
-            case .capturing: draw("camera.fill", centerX: rightX)
-            case .off:
-                draw("camera", centerX: rightX)
-                cg.setStrokeColor(UIColor.white.cgColor)
-                cg.setLineWidth(CGFloat(height) * 0.075)
-                cg.setLineCap(.round)
-                let s = CGFloat(height) * 0.30
-                cg.move(to: CGPoint(x: rightX - s, y: CGFloat(height) / 2 + s))
-                cg.addLine(to: CGPoint(x: rightX + s, y: CGFloat(height) / 2 - s))
-                cg.strokePath()
-            case .hidden:    break
-            }
-        }
-        return pack(image, width: width, height: height)
-    }
-
-    /// Threshold to 1-bit and pack row-major (top row first), MSB-first, 1 = lit.
-    private static func pack(_ image: UIImage, width: Int, height: Int) -> FrameBitmap {
-        guard let cg = image.cgImage else {
-            return FrameBitmap(width: width, height: height, packed: Data())
-        }
         var gray = [UInt8](repeating: 0, count: width * height)
-        gray.withUnsafeMutableBytes { buf in
-            guard let base = buf.baseAddress,
-                  let ctx = CGContext(
-                    data: base, width: width, height: height,
-                    bitsPerComponent: 8, bytesPerRow: width,
-                    space: CGColorSpaceCreateDeviceGray(),
-                    bitmapInfo: CGImageAlphaInfo.none.rawValue
-                  ) else { return }
-            // CoreGraphics origin is bottom-left; flip so buffer row 0 = top.
-            ctx.translateBy(x: 0, y: CGFloat(height))
-            ctx.scaleBy(x: 1, y: -1)
-            ctx.draw(cg, in: CGRect(x: 0, y: 0, width: width, height: height))
+        gray.withUnsafeMutableBytes { buffer in
+            guard let base = buffer.baseAddress,
+                  let cg = CGContext(data: base, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width,
+                                     space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue)
+            else { return }
+            // Top-left origin, as UIKit and a flipped AppKit context draw: buffer row 0 is the top.
+            cg.translateBy(x: 0, y: CGFloat(height))
+            cg.scaleBy(x: 1, y: -1)
+            draw(mic: mic, camera: camera, width: width, height: height, in: cg)
         }
 
         let rowBytes = (width + 7) / 8
@@ -135,4 +83,84 @@ public enum HUDRenderer {
         }
         return FrameBitmap(width: width, height: height, packed: Data(packed))
     }
+
+    private static func draw(mic: HUDMicState, camera: HUDCameraState, width: Int, height: Int, in cg: CGContext) {
+        #if canImport(UIKit)
+        UIGraphicsPushContext(cg)
+        defer { UIGraphicsPopContext() }
+        #endif
+
+        let iconPt = CGFloat(height) * 0.60
+        let leftX = CGFloat(width) * 0.30
+        let rightX = CGFloat(width) * 0.70
+
+        func symbol(_ name: String, centerX: CGFloat) {
+            #if canImport(UIKit)
+            let cfg = UIImage.SymbolConfiguration(pointSize: iconPt, weight: .semibold)
+            guard let img = UIImage(systemName: name, withConfiguration: cfg)?
+                .withTintColor(.white, renderingMode: .alwaysOriginal) else { return }
+            let size = img.size
+            img.draw(in: CGRect(x: centerX - size.width / 2, y: (CGFloat(height) - size.height) / 2,
+                                width: size.width, height: size.height))
+            #elseif canImport(AppKit)
+            guard let img = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
+                .withSymbolConfiguration(.init(pointSize: iconPt, weight: .semibold)) else { return }
+            let size = img.size
+            var proposed = CGRect(origin: .zero, size: size)
+            guard let shape = img.cgImage(forProposedRect: &proposed, context: nil, hints: nil),
+                  let white = whiteImage(from: shape) else { return }
+            let rect = CGRect(x: centerX - size.width / 2, y: (CGFloat(height) - size.height) / 2,
+                              width: size.width, height: size.height)
+            cg.saveGState()
+            cg.setBlendMode(.lighten)
+            // CGImages draw bottom-up: flip back within the icon's rectangle.
+            cg.translateBy(x: 0, y: rect.maxY + rect.minY)
+            cg.scaleBy(x: 1, y: -1)
+            cg.draw(white, in: rect)
+            cg.restoreGState()
+            #endif
+        }
+
+        switch mic {
+        case .listening: symbol("mic.fill", centerX: leftX)
+        case .muted:     symbol("mic.slash.fill", centerX: leftX)
+        case .hidden:    break
+        }
+
+        switch camera {
+        case .idle:      symbol("camera", centerX: rightX)
+        case .capturing: symbol("camera.fill", centerX: rightX)
+        case .off:
+            symbol("camera", centerX: rightX)
+            cg.setStrokeColor(gray: 1, alpha: 1)
+            cg.setLineWidth(CGFloat(height) * 0.075)
+            cg.setLineCap(.round)
+            let s = CGFloat(height) * 0.30
+            cg.move(to: CGPoint(x: rightX - s, y: CGFloat(height) / 2 + s))
+            cg.addLine(to: CGPoint(x: rightX + s, y: CGFloat(height) / 2 - s))
+            cg.strokePath()
+        case .hidden:    break
+        }
+    }
+
+    #if !canImport(UIKit) && canImport(AppKit)
+    /// The symbol's coverage as a gray image: white where the symbol is.
+    private static func whiteImage(from shape: CGImage) -> CGImage? {
+        let width = shape.width, height = shape.height
+        var rgba = [UInt8](repeating: 0, count: width * height * 4)
+        let drawn: Bool = rgba.withUnsafeMutableBytes { buffer in
+            guard let context = CGContext(data: buffer.baseAddress, width: width, height: height, bitsPerComponent: 8,
+                                          bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+                                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+            else { return false }
+            context.draw(shape, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return true
+        }
+        let coverage = stride(from: 3, to: rgba.count, by: 4).map { rgba[$0] }
+        guard drawn, let provider = CGDataProvider(data: Data(coverage) as CFData) else { return nil }
+        return CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 8, bytesPerRow: width,
+                       space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue),
+                       provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
+    }
+    #endif
 }

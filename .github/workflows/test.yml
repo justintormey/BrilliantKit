@@ -33,3 +33,5 @@ jobs:
       # need sound hardware, which GitHub's Mac runners do not have.
       - name: Build
         run: xcodebuild build-for-testing -scheme BrilliantKit-Package -destination 'generic/platform=iOS Simulator' -quiet
+      - name: Build for macOS
+        run: swift build --build-tests

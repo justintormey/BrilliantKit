@@ -34,6 +34,7 @@ final class SessionAudio {
     func start(microphone: Bool, keepAlive: Bool = false) throws {
         usesMicrophone = microphone
         keepsAlive = keepAlive
+        #if os(iOS)
         let session = AVAudioSession.sharedInstance()
         if microphone {
             try session.setCategory(
@@ -44,6 +45,7 @@ final class SessionAudio {
             try session.setCategory(.playback, mode: .spokenAudio, options: [.mixWithOthers])
         }
         try session.setActive(true)
+        #endif
         // New each time, because an engine that has used echo cancelling keeps its microphone.
         engine = AVAudioEngine()
         player = AVAudioPlayerNode()
@@ -100,13 +102,17 @@ final class SessionAudio {
         observers = [
             center.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated { self?.restart() }
-            },
+            }
+        ]
+        #if os(iOS)
+        observers.append(
             center.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
                 let type = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
                 guard type == AVAudioSession.InterruptionType.ended.rawValue else { return }
                 MainActor.assumeIsolated { self?.restart() }
             }
-        ]
+        )
+        #endif
     }
 
     private func restart() {
@@ -119,7 +125,9 @@ final class SessionAudio {
         stopPlaying()
         engine.stop()
         do {
+            #if os(iOS)
             try AVAudioSession.sharedInstance().setActive(true)
+            #endif
             try run()
         } catch {
             onLog?("Audio did not restart: \(error.localizedDescription)")
@@ -138,7 +146,9 @@ final class SessionAudio {
         stopPlaying()
         idle.stop()
         engine.stop()
+        #if os(iOS)
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        #endif
     }
 
     func play(_ pcm: Data) {
@@ -191,7 +201,11 @@ final class SessionAudio {
 
     /// Whether the glasses' microphones would hear the reply.
     var isLoud: Bool {
+        #if os(iOS)
         AVAudioSession.sharedInstance().currentRoute.outputs.contains { $0.portType == .builtInSpeaker }
+        #else
+        true   // a Mac plays out loud unless headphones are in, and it cannot tell us cheaply
+        #endif
     }
 
     /// 16 kHz PCM16 from the iPhone's microphone. Runs on the audio thread.

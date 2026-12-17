@@ -2,6 +2,14 @@
 
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [0.16.0] - 2026-12-17
+
+macOS. Nothing that worked on iOS changes.
+
+- **macOS 14 or newer:** every product builds and runs on the Mac. `HUDRenderer` draws through CoreGraphics on both platforms (SF Symbols from UIKit or AppKit); the conversation audio leaves out `AVAudioSession`, which the Mac does not have.
+- CI also builds the package and its tests for macOS.
+- Tests: 160 unit tests and 20 virtual-Halo tests (lens text, sensors, notifications, SDK examples) pass on macOS; a new `HUDRendererTests` checks the icons on both platforms. Conversations on a Mac with real glasses are still to try.
+
 ## [0.15.0] - 2026-12-17
 
 iPhone notifications, sound effects, the clock and system readings on Halo. Kit protocol 6: the glasses program is uploaded again on first connect.
