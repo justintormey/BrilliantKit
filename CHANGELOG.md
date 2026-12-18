@@ -2,6 +2,13 @@
 
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [0.18.0] - 2026-12-18
+
+Six more SDK examples in Swift, so every Halo example in brilliant_sdk that needs no window, other glasses or new kit calls is now ported (41 of 55).
+
+- **New examples:** `layout` (the SDK's Lua layout engine), `camera_sprite_loop` (photo after photo on the lens, dithered to 1 bit), `camera_extras` (the frame app's own camera pipeline), `speaker_lc3` (an LC3 file through the speaker), `wake_on_audio` (standby, then audio on wake) and `audio_duplex_sprites` (speaker, microphone and pictures at once, with a report on whether each keeps up). All six run on the virtual Halo and in `Examples/run-all.sh`.
+- Examples print the frame app's lines without an extra blank line.
+
 ## [0.17.0] - 2026-12-17
 
 The SDK's examples in Swift, and a fix that makes the receivers safe to use the way the SDK does. This finishes the brilliant_sdk parity work.

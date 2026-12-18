@@ -74,18 +74,29 @@ enum Kit {
         try await Task.sleep(for: .seconds(seconds * scale))
     }
 
-    static func lua(_ name: String) throws -> URL {
-        guard let url = Bundle.module.url(forResource: name, withExtension: nil, subdirectory: "Lua") else {
-            throw ExampleFailure.failed("Lua/\(name) is missing")
+    /// A file under Lua/, such as "layout/view.lua".
+    static func lua(_ name: String) throws -> URL { try resource("Lua/" + name) }
+
+    static func image(_ name: String) throws -> Data { try Data(contentsOf: resource("Images/" + name)) }
+
+    static func audio(_ name: String) throws -> Data { try Data(contentsOf: resource("Audio/" + name)) }
+
+    private static func resource(_ path: String) throws -> URL {
+        guard let url = Bundle.module.resourceURL?.appendingPathComponent(path),
+              FileManager.default.fileExists(atPath: url.path) else {
+            throw ExampleFailure.failed("\(path) is missing")
         }
         return url
     }
 
-    static func image(_ name: String) throws -> Data {
-        guard let url = Bundle.module.url(forResource: name, withExtension: nil, subdirectory: "Images") else {
-            throw ExampleFailure.failed("Images/\(name) is missing")
-        }
-        return try Data(contentsOf: url)
+    /// The Python examples' Halo-only check: false (after saying why) on other glasses.
+    static func isHalo(_ options: Options, otherwise why: String) async throws -> Bool {
+        let probe = Kit.ble(options)
+        _ = try await probe.connect(name: options.name)
+        let halo = probe.type == .halo
+        await probe.disconnect()
+        if !halo { print(why) }
+        return halo
     }
 
     /// The next value from a stream, or a timeout (asyncio.wait_for).
@@ -115,7 +126,7 @@ struct BrilliantExamples {
             options.emulatorPort = Int(args[i + 1])
             args.removeSubrange(i...i + 1)
         }
-        let all = bleExamples.merging(msgExamples) { first, _ in first }
+        let all = bleExamples.merging(msgExamples) { first, _ in first }.merging(moreMsgExamples) { first, _ in first }
         guard let command = args.first, command != "list", let example = all[command] else {
             if let command = args.first, command != "list" { print("No example called \(command).\n") }
             print("Usage: brilliant-examples <example> [--name NAME] [--emulator PORT] [arguments]\n")

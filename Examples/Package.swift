@@ -12,7 +12,7 @@ let package = Package(
             name: "brilliant-examples",
             dependencies: [.product(name: "BrilliantKit", package: "BrilliantKit")],
             path: "Sources/brilliant-examples",
-            resources: [.copy("Lua"), .copy("Images")]
+            resources: [.copy("Lua"), .copy("Images"), .copy("Audio")]
         )
     ]
 )

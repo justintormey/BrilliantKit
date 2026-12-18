@@ -14,7 +14,7 @@ BrilliantKit is MIT licensed, except for the parts below: code derived from work
 | `BrilliantBle`, `BrilliantMsg`, the `Tx*`/`Rx*` message types, the text layouts, `Heading`, `MagCalibration`, `CBOR`, `SMPClient` and the Halo firmware update: Swift ports of the API, algorithms and wire format | `brilliant_ble` (with `_smp.py`) and `brilliant_msg` (with `heading.py`, `calibration.py`) in the same project (2025) |
 | `FrameDFU`, `BluetoothDFUChannel`: a Swift port of the Frame firmware update | `brilliant_dfu_device.dart` in the same project's Flutter `brilliant_ble` (2025) |
 | `Tests/BrilliantKitTests/Fixtures/sdk-images/*.png`, unmodified (`rings_depth1.png` is `rings_1bit.png` saved at 1 bit a pixel) | `brilliant_msg/examples/images/` in the same project, commit `88255834` (2025) |
-| `Examples/Sources/brilliant-examples/Lua/*.lua` and `Images/*`, unmodified | `brilliant_ble/examples/lua/`, `brilliant_msg/examples/lua/` and `brilliant_msg/examples/images/` in the same project, commit `88255834` (2025) |
+| `Examples/Sources/brilliant-examples/Lua/**/*.lua`, `Images/*` and `Audio/*`, unmodified | `brilliant_ble/examples/lua/`, `brilliant_msg/examples/lua/`, `brilliant_msg/examples/images/` and `brilliant_msg/examples/audio/` in the same project, commit `88255834` (2025) |
 | `Examples/Sources/brilliant-examples/*.swift`: Swift ports of the examples | `brilliant_ble/examples/*.py` and `brilliant_msg/examples/*.py` in the same project (2025) |
 
 ```

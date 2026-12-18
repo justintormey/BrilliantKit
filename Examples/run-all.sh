@@ -29,6 +29,19 @@ for example in $EXAMPLES; do
         (sleep 4; python3 -c 'import base64,json,math,struct; print(json.dumps({"mic": base64.b64encode(struct.pack("<8000h", *[int(8000*math.sin(i/8)) for i in range(8000)])).decode()}))' \
             | nc -w 1 127.0.0.1 $((PORT + 1000)) > /dev/null) &
     fi
+    if [ "$example" = wake_on_audio ]; then
+        # The frame app goes to standby: tap to wake it, then give the microphone sound.
+        (sleep 6; echo '{"wake": "tap"}' | nc -w 1 127.0.0.1 $((PORT + 1000)) > /dev/null
+         sleep 0.5; python3 -c 'import base64,json,math,struct; print(json.dumps({"mic": base64.b64encode(struct.pack("<8000h", *[int(8000*math.sin(i/8)) for i in range(8000)])).decode()}))' \
+            | nc -w 1 127.0.0.1 $((PORT + 1000)) > /dev/null) &
+    fi
+    if [ "$example" = audio_duplex_sprites ]; then
+        # The microphone streams LC3 here: feed it LC3 frames (the speaker clip's) every half second.
+        (for _ in $(seq 16); do sleep 0.5
+            python3 -c 'import base64,json; print(json.dumps({"mic": base64.b64encode(open("Sources/brilliant-examples/Audio/female_w1_8k_s16.lc3","rb").read()[:4000]).decode()}))' \
+                | nc -w 1 127.0.0.1 $((PORT + 1000)) > /dev/null
+        done) &
+    fi
     scale=$EXAMPLES_TIME_SCALE
     [ "$example" = audio_clip ] && scale=1  # record for the full 5 seconds, so the sound lands inside
     if ! EXAMPLES_TIME_SCALE=$scale "$BIN" "$example" --emulator "$PORT" 3; then failed+=("$example"); fi

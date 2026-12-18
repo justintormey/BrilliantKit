@@ -10,7 +10,7 @@ Unofficial. Not affiliated with or endorsed by Brilliant Labs or Google; product
 
 ## Status
 
-Version 0.17.0. It passes its tests in Brilliant's Halo emulator, and has held conversations with the real Gemini and ElevenLabs services, photos included, through that virtual Halo. **It has not yet run on a real Halo**, so the speaker, echo cancelling, standby and sound wake added in 0.8.0 are tested only in the emulator. The API may change before 1.0.
+Version 0.18.0. It passes its tests in Brilliant's Halo emulator, and has held conversations with the real Gemini and ElevenLabs services, photos included, through that virtual Halo. **It has not yet run on a real Halo**, so the speaker, echo cancelling, standby and sound wake added in 0.8.0 are tested only in the emulator. The API may change before 1.0.
 
 - Replies play from Halo's own speaker when the glasses can cancel their echo, so you can talk over a reply. Otherwise they play on the iPhone, and with its loudspeaker you cannot talk over a reply, because the glasses would hear it too. Headphones avoid this.
 - The glasses can sleep when idle and wake on the button or a voice (`standbyPolicy`, `enterStandby`, `onWake`), and report battery and charging.
@@ -40,7 +40,7 @@ Run [Athena](https://github.com/justintormey/athena) or your own app and [open a
 iOS 17 or macOS 14 or newer, Xcode 26 or newer (Swift 6.2). On a Mac, the app needs Bluetooth permission (`NSBluetoothAlwaysUsageDescription`) and, for conversations, microphone permission; sandboxed apps also need the Bluetooth and audio-input entitlements.
 
 ```swift
-.package(url: "https://github.com/justintormey/BrilliantKit", from: "0.17.0")
+.package(url: "https://github.com/justintormey/BrilliantKit", from: "0.18.0")
 ```
 
 Then add the products you use to your target:

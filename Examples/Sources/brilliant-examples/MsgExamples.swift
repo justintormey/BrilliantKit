@@ -7,7 +7,12 @@ extension Kit {
     /// Connects, prints the header and battery/memory line, uploads `libs` and the
     /// frame app, starts it with prints shown, runs `body`, then stops the app and
     /// disconnects however it ends.
-    static func withFrameApp(_ options: Options, libs: [String], app: String,
+    ///
+    /// `files` go up before the app, under their own names (the layout example's helpers).
+    /// `prepare` runs before anything is uploaded, for a receiver that must be attached
+    /// before the app starts.
+    static func withFrameApp(_ options: Options, libs: [String], app: String, files: [String] = [],
+                             prepare: ((BrilliantMsg) async throws -> Void)? = nil,
                              _ body: (BrilliantMsg) async throws -> Void) async throws {
         let msg = Kit.msg(options)
         let name = try await msg.connect(name: options.name)
@@ -15,9 +20,13 @@ extension Kit {
             try await Kit.header(msg.ble, name)
             try await Kit.batteryAndMemory(msg.ble)
             try await msg.printShortText("Loading...")
-            try await msg.uploadStdLuaLibs(libs)
+            try await prepare?(msg)
+            if !libs.isEmpty { try await msg.uploadStdLuaLibs(libs) }
+            for file in files {
+                try await msg.ble.uploadFile(try Kit.lua(file), framePath: (file as NSString).lastPathComponent)
+            }
             try await msg.uploadFrameApp(try Kit.lua(app))
-            msg.attachPrintResponseHandler()
+            msg.attachPrintResponseHandler { print($0.trimmingCharacters(in: .newlines)) }
             if ProcessInfo.processInfo.environment["EXAMPLES_DEBUG"] != nil {
                 // Every message from the glasses, by code and size.
                 msg.registerDataResponseHandler(msg, codes: Array(0...255)) { print("<- 0x\(String(format: "%02x", $0.first ?? 0)) \($0.count) bytes") }
@@ -157,11 +166,7 @@ let msgExamples: [String: Example] = [
     },
 
     "sound_effects": Example(summary: "Halo-only: play the firmware's sfxr presets with the custom TxSoundEffect message.") { options in
-        let probe = Kit.ble(options)
-        _ = try await probe.connect(name: options.name)
-        let halo = probe.type == .halo
-        await probe.disconnect()
-        guard halo else { return print("Speaker is a Halo-only feature") }
+        guard try await Kit.isHalo(options, otherwise: "Speaker is a Halo-only feature") else { return }
         try await Kit.withFrameApp(options, libs: ["data"], app: "sound_effects_frame_app.lua") { msg in
             for effect in SoundEffect.allCases {
                 let seed = UInt32.random(in: .min ... .max)
