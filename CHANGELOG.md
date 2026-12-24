@@ -2,6 +2,11 @@
 
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [0.18.1] - 2026-12-23
+
+- **New example:** `halo_fetch_logs` prints the log files a Halo keeps, on firmware built with logging, then restarts the app (42 of the SDK's 55 examples). The virtual Halo has no `frame.log`, so there it says so and stops, as the Python does. Reading real logs has not been tried on glasses.
+- The README's count of ported examples was still 35.
+
 ## [0.18.0] - 2026-12-18
 
 Six more SDK examples in Swift, so every Halo example in brilliant_sdk that needs no window, other glasses or new kit calls is now ported (41 of 55).

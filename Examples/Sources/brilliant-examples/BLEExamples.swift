@@ -359,6 +359,24 @@ let bleExamples: [String: Example] = [
         }
     },
 
+    "halo_fetch_logs": Example(summary: "Print the log files a Halo keeps, on firmware built with logging (frame.log).") { options in
+        try await Kit.withBle(options, header: false) { ble, name in
+            print("# connected to \(name)")
+            do {
+                // Stop the running app, to have the Lua prompt to ourselves.
+                try await ble.sendBreakSignal()
+                try await Kit.sleep(0.3)
+                try await printLogs(ble)
+            } catch {
+                // The app was stopped: start it again before the error ends the example.
+                if ble.isConnected { try? await ble.sendResetSignal() }
+                throw error
+            }
+            print("\n# restarting main.lua")
+            try await ble.sendResetSignal()
+        }
+    },
+
     "ota_flash": Example(summary: "Flash signed app firmware to a Halo over the BLE SMP (MCUmgr) OTA service.",
                          realGlassesOnly: true) { options in
         // ota_flash <zephyr.signed.bin> [--yes] [--dangerously-auto-confirm]
@@ -385,6 +403,34 @@ let bleExamples: [String: Example] = [
         }
     },
 ]
+
+/// halo_fetch_logs.py's middle: list the files, then print each one in pieces that fit a reply.
+/// Released firmware usually has no frame.log.
+@MainActor
+private func printLogs(_ ble: BrilliantBle) async throws {
+    guard try await ble.sendLua("print(frame.log ~= nil)", awaitPrint: true, timeout: .seconds(10)).trimmed == "true" else {
+        return print("# this device does not support frame.log - nothing to fetch")
+    }
+    let files = try await ble.sendLua(
+        "local t={} for _,f in ipairs(frame.log.list()) do t[#t+1]=f.name..\":\"..f.size end print(table.concat(t,\",\"))",
+        awaitPrint: true, timeout: .seconds(10)).trimmed
+    print("# log files: \(files)")
+    let chunk = 180
+    for entry in files.split(separator: ",").map({ $0.trimmingCharacters(in: .whitespaces) }) where !entry.isEmpty {
+        print("\n===== \(entry) =====")
+        let file = entry.prefix { $0 != ":" && $0 != " " }
+        // Load the file into a global, then print it a piece at a time.
+        let reply = try await ble.sendLua("__l = frame.log.read(\"\(file)\") print(#__l)", awaitPrint: true, timeout: .seconds(15)).trimmed
+        guard let size = Int(reply) else { throw ExampleFailure.failed("reading \(file) answered: \(reply)") }
+        for start in stride(from: 1, through: size, by: chunk) {
+            let piece = try await ble.sendLua("print(string.sub(__l,\(start),\(start + chunk - 1)))", awaitPrint: true, timeout: .seconds(10))
+            // A reply longer than the piece asked for ends with a line break that is not the file's.
+            let added = (piece ?? "").utf8.count > min(chunk, size - start + 1) && piece?.last == "\n"
+            print((piece ?? "").dropLast(added ? 1 : 0), terminator: "")
+        }
+        _ = try await ble.sendLua("__l = nil print(1)", awaitPrint: true, timeout: .seconds(10))
+    }
+}
 
 extension Data {
     init(hex: String) {

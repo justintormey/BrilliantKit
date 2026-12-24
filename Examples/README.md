@@ -67,7 +67,7 @@ The sound examples run in real time, so `speaker_lc3` takes its 20 seconds.
 | echo | ✓ | |
 | halo_ancs_notifications | ✓ | installs ancs_notifications.lua as main.lua |
 | halo_bitmap | ✓ | |
-| halo_fetch_logs | – | not ported yet: `frame.log` has no BrilliantKit call |
+| halo_fetch_logs | ✓ | reads logs only on firmware built with `frame.log`; the virtual Halo has none |
 | halo_standby | ✓ | |
 | hello_noa | ✓ | |
 | hello_world | ✓ | |
@@ -116,4 +116,4 @@ The sound examples run in real time, so `speaker_lc3` takes its 20 seconds.
 | tx_sound_effect | – | a helper, not an example: `TxSoundEffect` in BrilliantKit |
 | wake_on_audio | ✓ | Halo only; saves a WAV file |
 
-41 ported, 40 of them run against the virtual Halo by `run-all.sh`.
+42 ported, 41 of them run against the virtual Halo by `run-all.sh`.
